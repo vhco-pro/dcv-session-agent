@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: michielvha/go-ci-action@ab14d6420148179e8d20ecc0b7cb89760193cb37 # v0.1.0
+      - uses: michielvha/go-ci-action@6ec7f314b47b6b7404865035616a0374b3e86a71 # v0.1.2
 
   # Tags main, and a branch whose open PR has the release:preview label at this
   # commit. Every other run only calculates the version.
@@ -35,7 +35,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: vhco-pro/version-workflow/.github/workflows/version.yml@46a1ac93fdbd3abaa3a7d17259c5565edd2053c0 # v0.1.2
+    uses: vhco-pro/version-workflow/.github/workflows/version.yml@c30d3b5bf3e902a0043f6eb916f968f06378e38c # v0.1.3
     with:
       release-app-client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
     secrets:
