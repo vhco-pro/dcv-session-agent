@@ -30,10 +30,10 @@ func (f *fakeRunner) run(_ context.Context, name string, args ...string) ([]byte
 	f.calls = append(f.calls, call{name, args})
 	if f.respond != nil {
 		out, err := f.respond(name, args)
-		// Default `id -u` success to a regular uid when a test didn't specify one,
-		// so the provisioner's UID-floor check passes for "user exists" cases.
+		// Default `id` success to an account this agent created when a test didn't
+		// specify one, so the provisioner's checks pass for "user exists" cases.
 		if name == "id" && err == nil && len(out) == 0 {
-			return []byte("1001\n"), nil
+			return defaultID(args), nil
 		}
 		if err == nil && len(out) == 0 {
 			return defaultDescribe(name, args), nil
@@ -41,7 +41,7 @@ func (f *fakeRunner) run(_ context.Context, name string, args ...string) ([]byte
 		return out, err
 	}
 	if name == "id" {
-		return []byte("1001\n"), nil
+		return defaultID(args), nil
 	}
 	return defaultDescribe(name, args), nil
 }
@@ -53,6 +53,15 @@ func defaultDescribe(name string, args []string) []byte {
 		return fmt.Appendf(nil, `{"id":%q,"owner":%q,"type":"virtual","num-of-connections":0}`, args[1], args[1])
 	}
 	return nil
+}
+
+// defaultID answers `id -u` with a regular uid and `id -nG` with the user's own
+// group plus the agent's group.
+func defaultID(args []string) []byte {
+	if len(args) > 0 && args[0] == "-nG" {
+		return []byte("alice " + ManagedGroup + "\n")
+	}
+	return []byte("1001\n")
 }
 
 func (f *fakeRunner) called(name string, firstArg string) bool {
@@ -91,6 +100,222 @@ func TestLocalProvisioner_CreatesWhenAbsentSkipsWhenPresent(t *testing.T) {
 			if c.name == "useradd" {
 				t.Errorf("useradd must not be called when the user exists")
 			}
+		}
+	})
+}
+
+func TestLocalProvisioner_ExistingAccounts(t *testing.T) {
+	// respondFor builds a runner where the account exists with the given uid and groups.
+	respondFor := func(uid, groups string) *fakeRunner {
+		return &fakeRunner{respond: func(name string, args []string) ([]byte, error) {
+			if name == "id" && len(args) > 0 && args[0] == "-nG" {
+				return []byte(groups + "\n"), nil
+			}
+			if name == "id" {
+				return []byte(uid + "\n"), nil
+			}
+			return nil, nil
+		}}
+	}
+	noUseradd := func(t *testing.T, f *fakeRunner) {
+		t.Helper()
+		if f.argsOf("useradd") != nil || f.argsOf("usermod") != nil {
+			t.Errorf("an existing account must not be changed, calls: %+v", f.calls)
+		}
+	}
+
+	t.Run("created by the agent -> used", func(t *testing.T) {
+		f := respondFor("1001", "alice "+ManagedGroup)
+		p := &LocalProvisioner{Run: f.run, Log: testLogger()}
+		if err := p.EnsureUser(context.Background(), "alice"); err != nil {
+			t.Fatal(err)
+		}
+		noUseradd(t, f)
+	})
+
+	t.Run("not created by the agent -> refused", func(t *testing.T) {
+		f := respondFor("1001", "rocky adm wheel systemd-journal")
+		p := &LocalProvisioner{Run: f.run, Log: testLogger()}
+		if err := p.EnsureUser(context.Background(), "rocky"); err == nil {
+			t.Fatal("expected refusal for an account outside the agent's group")
+		}
+		noUseradd(t, f)
+	})
+
+	t.Run("group name is matched whole", func(t *testing.T) {
+		f := respondFor("1001", "bob x"+ManagedGroup+" "+ManagedGroup+"x")
+		p := &LocalProvisioner{Run: f.run, Log: testLogger()}
+		if err := p.EnsureUser(context.Background(), "bob"); err == nil {
+			t.Fatal("expected refusal: no group is exactly the agent's group")
+		}
+	})
+
+	t.Run("group lookup fails -> refused", func(t *testing.T) {
+		f := &fakeRunner{respond: func(name string, args []string) ([]byte, error) {
+			if name == "id" && len(args) > 0 && args[0] == "-nG" {
+				return nil, errors.New("id failed")
+			}
+			return nil, nil
+		}}
+		p := &LocalProvisioner{Run: f.run, Log: testLogger()}
+		if err := p.EnsureUser(context.Background(), "alice"); err == nil {
+			t.Fatal("expected refusal when membership cannot be read")
+		}
+	})
+
+	t.Run("system uid -> refused even in the group", func(t *testing.T) {
+		f := respondFor("998", "svc "+ManagedGroup)
+		p := &LocalProvisioner{Run: f.run, Log: testLogger()}
+		if err := p.EnsureUser(context.Background(), "svc"); err == nil {
+			t.Fatal("expected refusal for a uid below the regular range")
+		}
+	})
+}
+
+// CheckUser is the read-only form used while a connection is authenticated: it
+// accepts what EnsureUser would use as is, and never creates or changes anything.
+func TestProvisioner_CheckUser(t *testing.T) {
+	readOnly := func(t *testing.T, f *fakeRunner) {
+		t.Helper()
+		for _, c := range f.calls {
+			if c.name != "id" && c.name != "getent" {
+				t.Errorf("CheckUser ran %s %v", c.name, c.args)
+			}
+		}
+	}
+	local := func(respond func(string, []string) ([]byte, error)) (*LocalProvisioner, *fakeRunner) {
+		f := &fakeRunner{respond: respond}
+		return &LocalProvisioner{Run: f.run, Log: testLogger()}, f
+	}
+
+	t.Run("local: account of this agent -> ok", func(t *testing.T) {
+		p, f := local(nil)
+		if err := p.CheckUser(context.Background(), "alice"); err != nil {
+			t.Fatal(err)
+		}
+		readOnly(t, f)
+	})
+	t.Run("local: account outside the group -> refused", func(t *testing.T) {
+		p, f := local(func(name string, args []string) ([]byte, error) {
+			if name == "id" && args[0] == "-nG" {
+				return []byte("rocky wheel\n"), nil
+			}
+			return nil, nil
+		})
+		if err := p.CheckUser(context.Background(), "rocky"); err == nil {
+			t.Fatal("expected refusal")
+		}
+		readOnly(t, f)
+	})
+	t.Run("local: no such account -> refused, not created", func(t *testing.T) {
+		p, f := local(func(name string, _ []string) ([]byte, error) {
+			if name == "id" {
+				return nil, errors.New("no such user")
+			}
+			return nil, nil
+		})
+		if err := p.CheckUser(context.Background(), "ghost"); err == nil {
+			t.Fatal("expected refusal")
+		}
+		readOnly(t, f)
+	})
+	t.Run("sssd: resolvable -> ok, unresolvable -> refused", func(t *testing.T) {
+		ok := &fakeRunner{}
+		if err := (&SSSDProvisioner{Run: ok.run, Log: testLogger()}).CheckUser(context.Background(), "alice"); err != nil {
+			t.Fatal(err)
+		}
+		bad := &fakeRunner{respond: func(string, []string) ([]byte, error) { return nil, errors.New("not found") }}
+		if err := (&SSSDProvisioner{Run: bad.run, Log: testLogger()}).CheckUser(context.Background(), "ghost"); err == nil {
+			t.Fatal("expected refusal")
+		}
+	})
+}
+
+// Two first requests can both find the group missing; the one whose groupadd
+// loses must still succeed.
+func TestLocalProvisioner_ManagedGroupCreatedConcurrently(t *testing.T) {
+	lookups := 0
+	f := &fakeRunner{respond: func(name string, args []string) ([]byte, error) {
+		switch {
+		case name == "id", name == "stat":
+			return nil, errors.New("absent")
+		case name == "getent" && len(args) == 2 && args[1] == ManagedGroup:
+			if lookups++; lookups == 1 {
+				return nil, errors.New("not found")
+			}
+			return []byte(ManagedGroup + ":x:990:"), nil
+		case name == "groupadd" && slices.Contains(args, ManagedGroup):
+			return []byte("group exists"), errors.New("exit status 9")
+		}
+		return nil, nil
+	}}
+	p := &LocalProvisioner{Run: f.run, Log: testLogger()}
+	if err := p.EnsureUser(context.Background(), "alice"); err != nil {
+		t.Fatalf("the group exists after all, so the account must be created: %v", err)
+	}
+	if f.argsOf("useradd") == nil {
+		t.Error("expected useradd")
+	}
+}
+
+func TestLocalProvisioner_NewAccountJoinsManagedGroup(t *testing.T) {
+	respondFor := func(groupExists bool) *fakeRunner {
+		return &fakeRunner{respond: func(name string, args []string) ([]byte, error) {
+			switch {
+			case name == "id", name == "stat":
+				return nil, errors.New("absent")
+			case name == "getent" && len(args) == 2 && args[0] == "group" && args[1] == ManagedGroup:
+				if groupExists {
+					return []byte(ManagedGroup + ":x:990:"), nil
+				}
+				return nil, errors.New("not found")
+			}
+			return nil, nil
+		}}
+	}
+
+	t.Run("group missing -> created first", func(t *testing.T) {
+		f := respondFor(false)
+		p := &LocalProvisioner{Run: f.run, Log: testLogger()}
+		if err := p.EnsureUser(context.Background(), "alice"); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"--system", "--", ManagedGroup}
+		if g := f.argsOf("groupadd"); !slices.Equal(g, want) {
+			t.Errorf("groupadd args = %v, want %v", g, want)
+		}
+		if !hasFlag(f.argsOf("useradd"), "--groups", ManagedGroup) {
+			t.Errorf("expected useradd --groups %s, got %v", ManagedGroup, f.argsOf("useradd"))
+		}
+	})
+
+	t.Run("group present -> not recreated", func(t *testing.T) {
+		f := respondFor(true)
+		p := &LocalProvisioner{Run: f.run, Log: testLogger()}
+		if err := p.EnsureUser(context.Background(), "alice"); err != nil {
+			t.Fatal(err)
+		}
+		if f.argsOf("groupadd") != nil {
+			t.Errorf("must not recreate the group, calls: %+v", f.calls)
+		}
+		if !hasFlag(f.argsOf("useradd"), "--groups", ManagedGroup) {
+			t.Errorf("expected useradd --groups %s, got %v", ManagedGroup, f.argsOf("useradd"))
+		}
+	})
+
+	t.Run("group cannot be created -> no account", func(t *testing.T) {
+		f := &fakeRunner{respond: func(name string, args []string) ([]byte, error) {
+			if name == "id" || name == "stat" || name == "getent" || name == "groupadd" {
+				return nil, errors.New("failed")
+			}
+			return nil, nil
+		}}
+		p := &LocalProvisioner{Run: f.run, Log: testLogger()}
+		if err := p.EnsureUser(context.Background(), "alice"); err == nil {
+			t.Fatal("expected an error when the group cannot be created")
+		}
+		if f.argsOf("useradd") != nil {
+			t.Error("must not create an account it could not mark as its own")
 		}
 	})
 }
@@ -161,8 +386,10 @@ func TestLocalProvisioner_AdoptsUIDFromPersistedHome(t *testing.T) {
 			t.Errorf("expected adopted --uid/--gid 1002, got useradd %v", args)
 		}
 		// The group must be recreated first, or `useradd --gid` fails.
-		if g := f.argsOf("groupadd"); !hasFlag(g, "--gid", "1002") {
-			t.Errorf("expected groupadd --gid 1002, got %v", g)
+		if !slices.ContainsFunc(f.calls, func(c call) bool {
+			return c.name == "groupadd" && hasFlag(c.args, "--gid", "1002")
+		}) {
+			t.Errorf("expected groupadd --gid 1002, calls: %+v", f.calls)
 		}
 		// `--` must still terminate options so a username is never read as a flag.
 		if len(args) < 2 || args[len(args)-2] != "--" {
