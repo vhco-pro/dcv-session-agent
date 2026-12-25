@@ -42,7 +42,7 @@ func main() {
 	client := verifier.NoRedirectClient(10 * time.Second)
 
 	// Which verified callers map to a user: SSO sessions in the allowed accounts.
-	policy, err := callerPolicy(context.Background())
+	policy, err := callerPolicy(context.Background(), imds.AccountID)
 	if err != nil {
 		log.Error("cannot determine the allowed callers", "err", err)
 		os.Exit(1)
@@ -77,6 +77,8 @@ func main() {
 	// (token verify + ensure-session) enforce it.
 	authorizer := authz.Parse(os.Getenv("DSA_AUTHZ"), session.DefaultRunner)
 	v.Authz = authorizer
+	// A connection is accepted only for an account the backend would use as is.
+	v.Account = prov.CheckUser
 	ensure.Authz = authorizer
 
 	mux := http.NewServeMux()
@@ -116,12 +118,13 @@ func main() {
 
 // callerPolicy builds the identity policy from DSA_ALLOWED_ACCOUNTS and
 // DSA_ALLOWED_ROLE_PATTERN. With no account configured it allows the account
-// this instance runs in, read from instance metadata. It fails when neither is
-// available, so the agent never starts without knowing whose callers to accept.
-func callerPolicy(ctx context.Context) (identity.Policy, error) {
+// this instance runs in, which ownAccount reads from instance metadata. It
+// fails when neither is available, so the agent never starts without knowing
+// whose callers to accept.
+func callerPolicy(ctx context.Context, ownAccount func(context.Context) (string, error)) (identity.Policy, error) {
 	accounts := os.Getenv("DSA_ALLOWED_ACCOUNTS")
 	if accounts == "" {
-		own, err := imds.AccountID(ctx)
+		own, err := ownAccount(ctx)
 		if err != nil {
 			return identity.Policy{}, fmt.Errorf("DSA_ALLOWED_ACCOUNTS is not set and the instance account could not be read: %w", err)
 		}

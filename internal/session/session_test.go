@@ -159,6 +159,92 @@ func TestLocalProvisioner_ExistingAccounts(t *testing.T) {
 	})
 }
 
+// CheckUser is the read-only form used while a connection is authenticated: it
+// accepts what EnsureUser would use as is, and never creates or changes anything.
+func TestProvisioner_CheckUser(t *testing.T) {
+	readOnly := func(t *testing.T, f *fakeRunner) {
+		t.Helper()
+		for _, c := range f.calls {
+			if c.name != "id" && c.name != "getent" {
+				t.Errorf("CheckUser ran %s %v", c.name, c.args)
+			}
+		}
+	}
+	local := func(respond func(string, []string) ([]byte, error)) (*LocalProvisioner, *fakeRunner) {
+		f := &fakeRunner{respond: respond}
+		return &LocalProvisioner{Run: f.run, Log: testLogger()}, f
+	}
+
+	t.Run("local: account of this agent -> ok", func(t *testing.T) {
+		p, f := local(nil)
+		if err := p.CheckUser(context.Background(), "alice"); err != nil {
+			t.Fatal(err)
+		}
+		readOnly(t, f)
+	})
+	t.Run("local: account outside the group -> refused", func(t *testing.T) {
+		p, f := local(func(name string, args []string) ([]byte, error) {
+			if name == "id" && args[0] == "-nG" {
+				return []byte("rocky wheel\n"), nil
+			}
+			return nil, nil
+		})
+		if err := p.CheckUser(context.Background(), "rocky"); err == nil {
+			t.Fatal("expected refusal")
+		}
+		readOnly(t, f)
+	})
+	t.Run("local: no such account -> refused, not created", func(t *testing.T) {
+		p, f := local(func(name string, _ []string) ([]byte, error) {
+			if name == "id" {
+				return nil, errors.New("no such user")
+			}
+			return nil, nil
+		})
+		if err := p.CheckUser(context.Background(), "ghost"); err == nil {
+			t.Fatal("expected refusal")
+		}
+		readOnly(t, f)
+	})
+	t.Run("sssd: resolvable -> ok, unresolvable -> refused", func(t *testing.T) {
+		ok := &fakeRunner{}
+		if err := (&SSSDProvisioner{Run: ok.run, Log: testLogger()}).CheckUser(context.Background(), "alice"); err != nil {
+			t.Fatal(err)
+		}
+		bad := &fakeRunner{respond: func(string, []string) ([]byte, error) { return nil, errors.New("not found") }}
+		if err := (&SSSDProvisioner{Run: bad.run, Log: testLogger()}).CheckUser(context.Background(), "ghost"); err == nil {
+			t.Fatal("expected refusal")
+		}
+	})
+}
+
+// Two first requests can both find the group missing; the one whose groupadd
+// loses must still succeed.
+func TestLocalProvisioner_ManagedGroupCreatedConcurrently(t *testing.T) {
+	lookups := 0
+	f := &fakeRunner{respond: func(name string, args []string) ([]byte, error) {
+		switch {
+		case name == "id", name == "stat":
+			return nil, errors.New("absent")
+		case name == "getent" && len(args) == 2 && args[1] == ManagedGroup:
+			if lookups++; lookups == 1 {
+				return nil, errors.New("not found")
+			}
+			return []byte(ManagedGroup + ":x:990:"), nil
+		case name == "groupadd" && slices.Contains(args, ManagedGroup):
+			return []byte("group exists"), errors.New("exit status 9")
+		}
+		return nil, nil
+	}}
+	p := &LocalProvisioner{Run: f.run, Log: testLogger()}
+	if err := p.EnsureUser(context.Background(), "alice"); err != nil {
+		t.Fatalf("the group exists after all, so the account must be created: %v", err)
+	}
+	if f.argsOf("useradd") == nil {
+		t.Error("expected useradd")
+	}
+}
+
 func TestLocalProvisioner_NewAccountJoinsManagedGroup(t *testing.T) {
 	respondFor := func(groupExists bool) *fakeRunner {
 		return &fakeRunner{respond: func(name string, args []string) ([]byte, error) {

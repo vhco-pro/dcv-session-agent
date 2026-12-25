@@ -6,6 +6,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os/exec"
@@ -48,6 +49,9 @@ func DefaultRunner(ctx context.Context, name string, args ...string) ([]byte, er
 type Provisioner interface {
 	// EnsureUser makes username a usable local account with a home directory.
 	EnsureUser(ctx context.Context, username string) error
+	// CheckUser reports whether username is an account EnsureUser would use as
+	// it is. It only reads: it never creates or changes an account.
+	CheckUser(ctx context.Context, username string) error
 	// Name is the backend identifier ("local" | "sssd").
 	Name() string
 }
@@ -60,25 +64,37 @@ type LocalProvisioner struct {
 
 func (p *LocalProvisioner) Name() string { return "local" }
 
+// errNoAccount means the host has no account of that name.
+var errNoAccount = errors.New("no such account")
+
+// CheckUser accepts an existing regular account that this agent created.
+func (p *LocalProvisioner) CheckUser(ctx context.Context, username string) error {
+	out, err := p.Run(ctx, "id", "-u", username)
+	if err != nil {
+		return fmt.Errorf("local: %q: %w", username, errNoAccount)
+	}
+	// Refuse a system/service account (UID < 1000) and any account this agent
+	// did not create.
+	uid, perr := strconv.Atoi(strings.TrimSpace(string(out)))
+	if perr != nil || uid < minUserUID {
+		return fmt.Errorf("local: refusing to use existing non-regular account %q (uid %q)", username, strings.TrimSpace(string(out)))
+	}
+	groups, err := p.Run(ctx, "id", "-nG", username)
+	if err != nil {
+		return fmt.Errorf("local: reading groups of %q: %w", username, err)
+	}
+	if !slices.Contains(strings.Fields(string(groups)), ManagedGroup) {
+		return fmt.Errorf("local: refusing to use existing account %q: it is not in group %q", username, ManagedGroup)
+	}
+	return nil
+}
+
 // EnsureUser creates the user with a home directory and shell if absent. No
 // password is ever set — identity is proven by the AWS token, not a secret
 // (spec NF-01).
 func (p *LocalProvisioner) EnsureUser(ctx context.Context, username string) error {
-	if out, err := p.Run(ctx, "id", "-u", username); err == nil {
-		// Already exists: refuse a system/service account (UID < 1000) and any
-		// account this agent did not create.
-		uid, perr := strconv.Atoi(strings.TrimSpace(string(out)))
-		if perr != nil || uid < minUserUID {
-			return fmt.Errorf("local: refusing to use existing non-regular account %q (uid %q)", username, strings.TrimSpace(string(out)))
-		}
-		groups, err := p.Run(ctx, "id", "-nG", username)
-		if err != nil {
-			return fmt.Errorf("local: reading groups of %q: %w", username, err)
-		}
-		if !slices.Contains(strings.Fields(string(groups)), ManagedGroup) {
-			return fmt.Errorf("local: refusing to use existing account %q: it is not in group %q", username, ManagedGroup)
-		}
-		return nil
+	if err := p.CheckUser(ctx, username); !errors.Is(err, errNoAccount) {
+		return err // usable as it is (nil), or exists and is refused
 	}
 	if err := p.ensureManagedGroup(ctx); err != nil {
 		return err
@@ -102,10 +118,15 @@ func (p *LocalProvisioner) ensureManagedGroup(ctx context.Context) error {
 	if _, err := p.Run(ctx, "getent", "group", ManagedGroup); err == nil {
 		return nil
 	}
-	if out, err := p.Run(ctx, "groupadd", "--system", "--", ManagedGroup); err != nil {
-		return fmt.Errorf("local: groupadd %q: %w (%s)", ManagedGroup, err, out)
+	out, err := p.Run(ctx, "groupadd", "--system", "--", ManagedGroup)
+	if err == nil {
+		return nil
 	}
-	return nil
+	// Another request may have created it in the meantime.
+	if _, gerr := p.Run(ctx, "getent", "group", ManagedGroup); gerr == nil {
+		return nil
+	}
+	return fmt.Errorf("local: groupadd %q: %w (%s)", ManagedGroup, err, out)
 }
 
 // adoptHomeOwner returns the uid/gid that a leftover home directory is already
@@ -170,6 +191,11 @@ type SSSDProvisioner struct {
 }
 
 func (p *SSSDProvisioner) Name() string { return "sssd" }
+
+// CheckUser is the same test as EnsureUser: the directory must resolve the user.
+func (p *SSSDProvisioner) CheckUser(ctx context.Context, username string) error {
+	return p.EnsureUser(ctx, username)
+}
 
 func (p *SSSDProvisioner) EnsureUser(ctx context.Context, username string) error {
 	if _, err := p.Run(ctx, "getent", "passwd", username); err != nil {
