@@ -96,6 +96,12 @@ The `local` backend adds every account it creates to the group `dcv-session-agen
 and uses an existing account only when it is a member. To let the agent use an
 account that was created another way, add it: `usermod -aG dcv-session-agent <user>`.
 
+The `local` backend records the uid and gid of every account in
+`/home/.dcv-session-agent/ids` (root only). When `/home` is a volume that outlives
+the instance, an account created again after a replace gets the ids that own its
+home, whatever order people connect in. A login is refused when those ids are
+held by another account; the log names both.
+
 ## Repository layout
 
 ```

@@ -259,6 +259,9 @@ func TestLocalProvisioner_AdoptsUIDFromPersistedHome(t *testing.T) {
 				}
 				return []byte(statOut + "\n"), nil
 			case "getent":
+				if len(args) == 1 { // whole database: one regular account and its group
+					return []byte("bob:x:1002:1002::/home/bob:/bin/bash\n"), nil
+				}
 				if len(args) > 0 && args[0] == "passwd" {
 					if uidTaken {
 						return []byte("bob:x:1002:..."), nil
@@ -312,38 +315,58 @@ func TestLocalProvisioner_AdoptsUIDFromPersistedHome(t *testing.T) {
 		}
 	})
 
-	t.Run("uid already taken -> falls back, never blocks login", func(t *testing.T) {
+	t.Run("uid already taken -> refused, no second owner", func(t *testing.T) {
 		f := respondFor("1002:1002", true, true)
 		p := &LocalProvisioner{Run: f.run, Log: testLogger()}
-		if err := p.EnsureUser(context.Background(), "qj6559-a"); err != nil {
-			t.Fatalf("must still create the account: %v", err)
+		if err := p.EnsureUser(context.Background(), "qj6559-a"); err == nil {
+			t.Fatal("expected refusal: another account holds the uid that owns this home")
 		}
-		if hasFlag(f.argsOf("useradd"), "--uid", "1002") {
-			t.Error("must not adopt a uid another account already holds")
+		if f.argsOf("useradd") != nil {
+			t.Error("must not create an account when its home belongs to another account's uid")
 		}
 	})
 
+	// freshUID returns the --uid passed to useradd, which must be a new regular id.
+	freshUID := func(t *testing.T, f *fakeRunner) {
+		t.Helper()
+		v, ok := flagValue(f.argsOf("useradd"), "--uid")
+		g, _ := flagValue(f.argsOf("useradd"), "--gid")
+		if !ok || v != "1003" || g != "1003" {
+			t.Errorf("expected fresh ids 1003:1003 (one above the highest in use), got useradd %v", f.argsOf("useradd"))
+		}
+	}
+
 	t.Run("system uid -> never adopted", func(t *testing.T) {
-		f := respondFor("0:0", false, true)
+		f := respondFor("0:0", false, false)
 		p := &LocalProvisioner{Run: f.run, Log: testLogger()}
 		if err := p.EnsureUser(context.Background(), "qj6559-a"); err != nil {
 			t.Fatal(err)
 		}
-		if hasFlag(f.argsOf("useradd"), "--uid", "0") {
-			t.Error("adopting a root-owned home would escalate past the minUserUID guard")
-		}
+		freshUID(t, f)
 	})
 
-	t.Run("no persisted home -> plain useradd", func(t *testing.T) {
+	t.Run("no persisted home -> fresh ids", func(t *testing.T) {
 		f := respondFor("", false, false)
 		p := &LocalProvisioner{Run: f.run, Log: testLogger()}
 		if err := p.EnsureUser(context.Background(), "newbie"); err != nil {
 			t.Fatal(err)
 		}
-		for _, a := range f.argsOf("useradd") {
-			if a == "--uid" {
-				t.Error("nothing to adopt; useradd should pick the uid")
+		freshUID(t, f)
+	})
+
+	t.Run("account list unreadable -> no account", func(t *testing.T) {
+		f := &fakeRunner{respond: func(name string, args []string) ([]byte, error) {
+			if name == "id" || name == "stat" || (name == "getent" && len(args) == 1) {
+				return nil, errors.New("failed")
 			}
+			return nil, nil
+		}}
+		p := &LocalProvisioner{Run: f.run, Log: testLogger()}
+		if err := p.EnsureUser(context.Background(), "newbie"); err == nil {
+			t.Fatal("expected an error: ids cannot be chosen without the account list")
+		}
+		if f.argsOf("useradd") != nil {
+			t.Error("must not create an account with guessed ids")
 		}
 	})
 }
