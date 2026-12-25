@@ -49,6 +49,24 @@ func TestInstance(t *testing.T) {
 	}
 }
 
+// The instance id does not depend on any other metadata lookup.
+func TestInstanceID(t *testing.T) {
+	serve(t, map[string]string{"/meta-data/instance-id": "i-0123456789abcdef0\n"}, http.StatusOK)
+	id, err := InstanceID(context.Background())
+	if err != nil || id != "i-0123456789abcdef0" {
+		t.Errorf("got %q, %v", id, err)
+	}
+
+	serve(t, map[string]string{"/meta-data/instance-id": "\n"}, http.StatusOK)
+	if id, err := InstanceID(context.Background()); err == nil {
+		t.Errorf("empty id: got %q, want error", id)
+	}
+	serve(t, nil, http.StatusOK)
+	if id, err := InstanceID(context.Background()); err == nil {
+		t.Errorf("missing id: got %q, want error", id)
+	}
+}
+
 func TestAccountID(t *testing.T) {
 	serve(t, map[string]string{
 		"/dynamic/instance-identity/document": `{"accountId":"123456789012","region":"eu-central-1"}`,

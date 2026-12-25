@@ -32,6 +32,22 @@ func Instance(ctx context.Context) (instanceID, region string, err error) {
 	return instanceID, region, nil
 }
 
+// InstanceID returns the id of this instance.
+func InstanceID(ctx context.Context) (string, error) {
+	client, token, err := session(ctx)
+	if err != nil {
+		return "", err
+	}
+	id, err := get(ctx, client, token, "/meta-data/instance-id")
+	if err != nil {
+		return "", err
+	}
+	if id == "" {
+		return "", fmt.Errorf("imds: empty instance id")
+	}
+	return id, nil
+}
+
 // AccountID returns the AWS account this instance belongs to, from the instance
 // identity document.
 func AccountID(ctx context.Context) (string, error) {

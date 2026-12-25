@@ -49,8 +49,8 @@ func main() {
 	}
 
 	// Tokens must be made for this workstation, named by its instance id.
-	workstation, _, err := imds.Instance(context.Background())
-	if err != nil || workstation == "" {
+	workstation, err := imds.InstanceID(context.Background())
+	if err != nil {
 		log.Error("cannot determine the workstation id", "err", err)
 		os.Exit(1)
 	}

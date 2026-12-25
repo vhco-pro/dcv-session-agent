@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -109,6 +110,14 @@ func VerifyToken(ctx context.Context, client *http.Client, workstation, token st
 	if err != nil {
 		return "", fmt.Errorf("token query cannot be parsed")
 	}
+	// The parameters this check reads are matched by exact name. STS may read
+	// names without regard to case, so the same name in another spelling would
+	// be a second value this check never saw.
+	for name := range q {
+		if canonical, ok := checkedParams[strings.ToLower(name)]; ok && name != canonical {
+			return "", fmt.Errorf("token carries a checked parameter under another spelling")
+		}
+	}
 	if a := q["Action"]; len(a) != 1 || a[0] != "GetCallerIdentity" {
 		return "", fmt.Errorf("token action is not GetCallerIdentity")
 	}
@@ -135,12 +144,7 @@ func VerifyToken(ctx context.Context, client *http.Client, workstation, token st
 	req.Header.Set(WorkstationHeader, workstation)
 	resp, err := client.Do(req)
 	if err != nil {
-		// A *url.Error prints the request URL, which is the token. Keep the cause only.
-		var ue *url.Error
-		if errors.As(err, &ue) {
-			err = ue.Err
-		}
-		return "", fmt.Errorf("re-executing token failed: %w", err)
+		return "", requestError(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxBody))
@@ -154,17 +158,64 @@ func VerifyToken(ctx context.Context, client *http.Client, workstation, token st
 	return out.Arn, nil
 }
 
-// checkLifetime requires one X-Amz-Date and one X-Amz-Expires, a lifetime of at
-// most MaxTokenLifetime, and a signing time that is neither past that lifetime
-// nor more than clockSkew ahead of this host's clock.
+// checkedParams are the query parameters VerifyToken reads or that carry the
+// signature, by lowercase name, with the one spelling that is accepted.
+var checkedParams = map[string]string{
+	"action":               "Action",
+	"version":              "Version",
+	"x-amz-algorithm":      "X-Amz-Algorithm",
+	"x-amz-credential":     "X-Amz-Credential",
+	"x-amz-date":           "X-Amz-Date",
+	"x-amz-expires":        "X-Amz-Expires",
+	"x-amz-security-token": "X-Amz-Security-Token",
+	"x-amz-signature":      "X-Amz-Signature",
+	"x-amz-signedheaders":  "X-Amz-SignedHeaders",
+}
+
+// requestError turns a failed request into an error that names a fixed category
+// and nothing else. The cause is not included: an *url.Error prints the request
+// URL, which is the token, and the text under it (a redirect target, a proxy's
+// answer) is not ours to vouch for. A timeout or cancellation still matches
+// errors.Is against the context errors.
+func requestError(err error) error {
+	var netErr net.Error
+	var opErr *net.OpError
+	switch {
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("re-executing token was cancelled: %w", context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("re-executing token timed out: %w", context.DeadlineExceeded)
+	case errors.As(err, &netErr) && netErr.Timeout():
+		return errors.New("re-executing token timed out")
+	case errors.As(err, &opErr):
+		return errors.New("re-executing token: connection failed")
+	default:
+		return errors.New("re-executing token: request failed")
+	}
+}
+
+var (
+	digits    = regexp.MustCompile(`^[1-9][0-9]{0,2}$`)
+	timestamp = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}Z$`)
+)
+
+// checkLifetime requires one X-Amz-Date and one X-Amz-Expires in the exact form
+// a SigV4 presigner writes them, a lifetime from one second to
+// MaxTokenLifetime, and a signing time that is not more than clockSkew ahead of
+// this host's clock. The token is refused from the instant its lifetime ends.
 func checkLifetime(q url.Values) error {
 	dates, expires := q["X-Amz-Date"], q["X-Amz-Expires"]
 	if len(dates) != 1 || len(expires) != 1 {
 		return fmt.Errorf("token does not state one signing time and one lifetime")
 	}
+	// At most three digits, so the number is small before it is multiplied.
+	maxSeconds := int(MaxTokenLifetime / time.Second)
 	seconds, err := strconv.Atoi(expires[0])
-	if err != nil || seconds < 1 || time.Duration(seconds)*time.Second > MaxTokenLifetime {
-		return fmt.Errorf("token lifetime is not between 1 second and %s", MaxTokenLifetime)
+	if !digits.MatchString(expires[0]) || err != nil || seconds < 1 || seconds > maxSeconds {
+		return fmt.Errorf("token lifetime is not between 1 and %d seconds", maxSeconds)
+	}
+	if !timestamp.MatchString(dates[0]) {
+		return fmt.Errorf("token signing time cannot be read")
 	}
 	signed, err := time.Parse("20060102T150405Z", dates[0])
 	if err != nil {
@@ -174,7 +225,7 @@ func checkLifetime(q url.Values) error {
 	if signed.After(t.Add(clockSkew)) {
 		return fmt.Errorf("token signing time is in the future")
 	}
-	if t.After(signed.Add(time.Duration(seconds) * time.Second)) {
+	if !t.Before(signed.Add(time.Duration(seconds) * time.Second)) {
 		return fmt.Errorf("token has expired")
 	}
 	return nil

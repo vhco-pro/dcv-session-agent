@@ -66,9 +66,11 @@ Two HTTP surfaces, both reached only over the localhost SSM tunnel (never intern
 ### The token
 
 The token is a presigned `sts:GetCallerIdentity` URL that the client makes for one
-connection to one workstation:
+workstation:
 
-- It is valid for at most 5 minutes (`X-Amz-Expires`); the client uses 2.
+- It is valid for at most 5 minutes (`X-Amz-Expires`); the client uses 2. It is
+  not single use: until it expires it is accepted again, by both endpoints of
+  that workstation.
 - Its signature covers the header `x-dcv-workstation`, set to the workstation's
   EC2 instance id. The agent sends that header with its own instance id when it
   runs the request, so STS refuses a token that was made for another workstation.

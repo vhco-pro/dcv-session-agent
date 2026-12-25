@@ -1,8 +1,12 @@
 package verifier
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -58,7 +62,7 @@ func TestVerifyToken_RejectsNonSTSAndMalformed(t *testing.T) {
 		"fragment":                  "https://sts.eu-central-1.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15&X-Amz-Date=20261225T060000Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation#x",
 		"two actions":               "https://sts.eu-central-1.amazonaws.com/?Action=GetCallerIdentity&Action=AssumeRole&Version=2011-06-15&X-Amz-Date=20261225T060000Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
 		"no version":                "https://sts.eu-central-1.amazonaws.com/?Action=GetCallerIdentity&X-Amz-Date=20261225T060000Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
-		"other version":             "https://sts.eu-central-1.amazonaws.com/?Action=GetCallerIdentity&Version=2099-01-01",
+		"other version":             "https://sts.eu-central-1.amazonaws.com/?Action=GetCallerIdentity&Version=2099-01-01&X-Amz-Date=20261225T060000Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
 		"two versions":              "https://sts.eu-central-1.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15&Version=2011-06-15&X-Amz-Date=20261225T060000Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
 		"semicolon in query":        "https://sts.eu-central-1.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15&X-Amz-Date=20261225T060000Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation&x=1;Action=AssumeRole",
 		"bad escape in query":       "https://sts.eu-central-1.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15&X-Amz-Date=20261225T060000Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation&x=%zz",
@@ -103,20 +107,32 @@ func TestVerifyToken_HappyPath(t *testing.T) {
 func TestVerifyToken_Lifetime(t *testing.T) {
 	const base = "https://sts.eu-central-1.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15"
 	refused := map[string]string{
-		"no expiry":                base + "&X-Amz-Date=20261225T060000Z&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
-		"no date":                  base + "&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
-		"expiry too long":          base + "&X-Amz-Date=20261225T060000Z&X-Amz-Expires=301&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
-		"a week":                   base + "&X-Amz-Date=20261225T060000Z&X-Amz-Expires=604800&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
-		"zero expiry":              base + "&X-Amz-Date=20261225T060000Z&X-Amz-Expires=0&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
-		"negative expiry":          base + "&X-Amz-Date=20261225T060000Z&X-Amz-Expires=-5&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
-		"expiry not a number":      base + "&X-Amz-Date=20261225T060000Z&X-Amz-Expires=2m&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
-		"two expiries":             base + "&X-Amz-Date=20261225T060000Z&X-Amz-Expires=120&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
-		"two dates":                base + "&X-Amz-Date=20261225T060000Z&X-Amz-Date=20261225T060000Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
-		"date in another format":   base + "&X-Amz-Date=2026-12-25T06:00:00Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
-		"already expired":          base + "&X-Amz-Date=20261225T055800Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
-		"expired a second ago":     base + "&X-Amz-Date=20261225T055929Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
-		"signed yesterday":         base + "&X-Amz-Date=20261224T060000Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
-		"signed far in the future": base + "&X-Amz-Date=20261225T061000Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"no expiry":                     base + "&X-Amz-Date=20261225T060000Z&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"no date":                       base + "&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"expiry too long":               base + "&X-Amz-Date=20261225T060000Z&X-Amz-Expires=301&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"a week":                        base + "&X-Amz-Date=20261225T060000Z&X-Amz-Expires=604800&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"zero expiry":                   base + "&X-Amz-Date=20261225T060000Z&X-Amz-Expires=0&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"negative expiry":               base + "&X-Amz-Date=20261225T060000Z&X-Amz-Expires=-5&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"expiry not a number":           base + "&X-Amz-Date=20261225T060000Z&X-Amz-Expires=2m&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"two expiries":                  base + "&X-Amz-Date=20261225T060000Z&X-Amz-Expires=120&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"two dates":                     base + "&X-Amz-Date=20261225T060000Z&X-Amz-Date=20261225T060000Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"date in another format":        base + "&X-Amz-Date=2026-12-25T06:00:00Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"already expired":               base + "&X-Amz-Date=20261225T055800Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"expired a second ago":          base + "&X-Amz-Date=20261225T055929Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"signed yesterday":              base + "&X-Amz-Date=20261224T060000Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"signed far in the future":      base + "&X-Amz-Date=20261225T061000Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"at the exact expiry instant":   base + "&X-Amz-Date=20261225T055930Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"a second past the skew":        base + "&X-Amz-Date=20261225T060231Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"expiry that overflows":         base + "&X-Amz-Date=20261225T060000Z&X-Amz-Expires=9223372036854775807&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"expiry that wraps when scaled": base + "&X-Amz-Date=20261225T060000Z&X-Amz-Expires=18446744133&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"expiry with a plus sign":       base + "&X-Amz-Date=20261225T060000Z&X-Amz-Expires=%2B120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"expiry with a leading zero":    base + "&X-Amz-Date=20261225T060000Z&X-Amz-Expires=0120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"date with fractional seconds":  base + "&X-Amz-Date=20261225T060000.5Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"date in lower case":            base + "&X-Amz-Date=20261225t060000z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"second expiry in another case": base + "&X-Amz-Date=20261225T060000Z&X-Amz-Expires=120&x-amz-expires=604800&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"second date in another case":   base + "&X-Amz-Date=20261225T060000Z&x-amz-date=20261225T060000Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"second action in another case": base + "&action=AssumeRole&X-Amz-Date=20261225T060000Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"signature in another case":     base + "&X-Amz-Date=20261225T060000Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation&x-amz-signature=00",
 	}
 	noRequest := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		t.Errorf("request sent to %s", r.URL.Host)
@@ -133,7 +149,9 @@ func TestVerifyToken_Lifetime(t *testing.T) {
 	accepted := map[string]string{
 		"client default":              "&X-Amz-Date=20261225T060000Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
 		"longest allowed":             "&X-Amz-Date=20261225T060000Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
-		"last second":                 "&X-Amz-Date=20261225T055930Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"one second before expiry":    "&X-Amz-Date=20261225T055931Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"one second of lifetime":      "&X-Amz-Date=20261225T060030Z&X-Amz-Expires=1&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
+		"exactly at the allowed skew": "&X-Amz-Date=20261225T060230Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
 		"client clock slightly ahead": "&X-Amz-Date=20261225T060100Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host%3Bx-dcv-workstation",
 	}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -182,13 +200,62 @@ func TestVerifyToken_ErrorsDoNotCarryTheToken(t *testing.T) {
 		})
 	}
 
-	t.Run("transport failure still says what failed", func(t *testing.T) {
-		_, err := VerifyToken(context.Background(), failing, testWorkstation, tokens["transport failure"])
-		if err == nil || !strings.Contains(err.Error(), "connection refused") {
-			t.Errorf("error = %v, want the cause without the URL", err)
-		}
-	})
+	// The cause of a transport failure is text this code does not control (a
+	// redirect target, a proxy's answer), so it can repeat the token. Only a
+	// fixed category may come back, and only that may be logged.
+	leaky := map[string]error{
+		"cause repeats the token":    errors.New("proxyconnect: bad response for https://sts/?" + good),
+		"dial failure":               &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("refused " + secret)},
+		"wrapped deadline":           fmt.Errorf("after %s: %w", secret, context.DeadlineExceeded),
+		"wrapped cancellation":       fmt.Errorf("after %s: %w", secret, context.Canceled),
+		"timeout that is no context": timeoutErr{secret},
+	}
+	category := map[string]string{
+		"cause repeats the token":    "request failed",
+		"dial failure":               "connection failed",
+		"wrapped deadline":           "timed out",
+		"wrapped cancellation":       "cancelled",
+		"timeout that is no context": "timed out",
+	}
+	for name, cause := range leaky {
+		t.Run("cause: "+name, func(t *testing.T) {
+			client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, cause })}
+			token := tokens["transport failure"]
+
+			_, err := VerifyToken(context.Background(), client, testWorkstation, token)
+			if err == nil || !strings.Contains(err.Error(), category[name]) {
+				t.Fatalf("error = %v, want category %q", err, category[name])
+			}
+			var logged bytes.Buffer
+			h := NewHandler(client, testWorkstation, testPolicy(t).Map, slog.New(slog.NewTextHandler(&logged, nil)))
+			body := postForm(h, url.Values{"sessionId": {"alice"}, "authenticationToken": {token}}).Body.String()
+
+			for _, text := range []string{err.Error(), logged.String(), body} {
+				for _, part := range []string{secret, "AKIAEXAMPLE", "X-Amz-Signature"} {
+					if strings.Contains(text, part) {
+						t.Errorf("%q appears in %q", part, text)
+					}
+				}
+			}
+			if !strings.Contains(logged.String(), category[name]) {
+				t.Errorf("the rejection must be logged with its category, log: %q", logged.String())
+			}
+			// Callers can still tell a timeout or a cancelled request apart.
+			for _, sentinel := range []error{context.DeadlineExceeded, context.Canceled} {
+				if errors.Is(cause, sentinel) != errors.Is(err, sentinel) {
+					t.Errorf("errors.Is(err, %v) = %v, want %v", sentinel, errors.Is(err, sentinel), errors.Is(cause, sentinel))
+				}
+			}
+		})
+	}
 }
+
+// timeoutErr is a net.Error that reports a timeout and is not a context error.
+type timeoutErr struct{ detail string }
+
+func (e timeoutErr) Error() string   { return "i/o timeout " + e.detail }
+func (e timeoutErr) Timeout() bool   { return true }
+func (e timeoutErr) Temporary() bool { return false }
 
 // A token is made for one workstation. The client signs a header that names it,
 // and the verifier sends that header with its own id, so STS itself refuses a
@@ -225,6 +292,8 @@ func TestVerifyToken_BoundToWorkstation(t *testing.T) {
 		"name is only a prefix":               base + "&X-Amz-SignedHeaders=host%3Bx-dcv-workstation-2",
 		"name is only a suffix":               base + "&X-Amz-SignedHeaders=host%3Bnot-x-dcv-workstation",
 		"name in another case":                base + "&X-Amz-SignedHeaders=host%3BX-Dcv-Workstation",
+		"list in the other order":             base + "&X-Amz-SignedHeaders=x-dcv-workstation%3Bhost",
+		"second list in another case":         base + "&X-Amz-SignedHeaders=host%3Bx-dcv-workstation&x-amz-signedheaders=host",
 		"host not signed":                     base + "&X-Amz-SignedHeaders=x-dcv-workstation",
 		"a header the verifier does not send": base + "&X-Amz-SignedHeaders=host%3Bx-dcv-workstation%3Bx-other",
 	}
