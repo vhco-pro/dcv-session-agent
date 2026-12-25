@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -34,12 +35,24 @@ func (f *fakeRunner) run(_ context.Context, name string, args ...string) ([]byte
 		if name == "id" && err == nil && len(out) == 0 {
 			return []byte("1001\n"), nil
 		}
+		if err == nil && len(out) == 0 {
+			return defaultDescribe(name, args), nil
+		}
 		return out, err
 	}
 	if name == "id" {
 		return []byte("1001\n"), nil
 	}
-	return nil, nil
+	return defaultDescribe(name, args), nil
+}
+
+// defaultDescribe answers `dcv describe-session <id> -j` with a virtual session
+// owned by the user it is named after, when a test didn't specify the output.
+func defaultDescribe(name string, args []string) []byte {
+	if name == "dcv" && len(args) > 1 && args[0] == "describe-session" {
+		return fmt.Appendf(nil, `{"id":%q,"owner":%q,"type":"virtual","num-of-connections":0}`, args[1], args[1])
+	}
+	return nil
 }
 
 func (f *fakeRunner) called(name string, firstArg string) bool {
@@ -222,6 +235,163 @@ func TestSSSDProvisioner_RequiresResolvableUser(t *testing.T) {
 	if f.called("useradd", "--create-home") {
 		t.Error("sssd backend must never create users")
 	}
+}
+
+// A session that already carries the user's name is used only when it is that
+// user's own virtual session. Anything else is closed and created again.
+func TestManager_EnsureSession_ChecksExistingSession(t *testing.T) {
+	// host models dcvserver with at most one session named "bob".
+	type host struct {
+		fakeRunner
+		describe   string // JSON of the existing session; "" = none
+		closeErr   error
+		closeTakes int // describe calls that still see the session after close
+	}
+	newHost := func(describe string) *host {
+		h := &host{describe: describe}
+		h.respond = func(name string, args []string) ([]byte, error) {
+			if name != "dcv" {
+				return nil, nil
+			}
+			switch args[0] {
+			case "describe-session":
+				if h.describe == "" {
+					return []byte("no such session"), errors.New("exit status 2")
+				}
+				if h.closeTakes > 0 {
+					if h.closeTakes--; h.closeTakes == 0 {
+						defer func() { h.describe = "" }()
+					}
+				}
+				return []byte(h.describe), nil
+			case "close-session":
+				if h.closeErr != nil {
+					return []byte("refused"), h.closeErr
+				}
+				if h.closeTakes == 0 {
+					h.describe = ""
+				}
+				return nil, nil
+			case "create-session":
+				if h.describe != "" {
+					return []byte("session already exists"), errors.New("exit status 1")
+				}
+				h.describe = `{"id":"bob","owner":"bob","type":"virtual"}`
+				return nil, nil
+			}
+			return nil, nil
+		}
+		return h
+	}
+	mgr := func(h *host) *Manager {
+		m := NewManager(&SSSDProvisioner{Run: h.run, Log: testLogger()}, h.run, testLogger())
+		m.closeWait = 0
+		return m
+	}
+	ran := func(h *host, sub string) int {
+		n := 0
+		for _, c := range h.calls {
+			if c.name == "dcv" && c.args[0] == sub {
+				n++
+			}
+		}
+		return n
+	}
+
+	t.Run("own virtual session -> kept", func(t *testing.T) {
+		h := newHost(`{"id":"bob","owner":"bob","type":"virtual","num-of-connections":1}`)
+		if _, err := mgr(h).EnsureSession(context.Background(), "bob"); err != nil {
+			t.Fatal(err)
+		}
+		if ran(h, "close-session") != 0 || ran(h, "create-session") != 0 {
+			t.Errorf("the user's own session must be left alone, calls: %+v", h.calls)
+		}
+	})
+
+	replaced := map[string]string{
+		"another owner":   `{"id":"bob","owner":"alice","type":"virtual"}`,
+		"console session": `{"id":"bob","owner":"bob","type":"console"}`,
+		"another user":    `{"id":"bob","owner":"bob","user":"alice","type":"virtual"}`,
+		"another id":      `{"id":"bobby","owner":"bob","type":"virtual"}`,
+		"owner in caps":   `{"id":"bob","owner":"BOB","type":"virtual"}`,
+	}
+	for name, describe := range replaced {
+		t.Run(name+" -> closed and created again", func(t *testing.T) {
+			h := newHost(describe)
+			sid, err := mgr(h).EnsureSession(context.Background(), "bob")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sid != "bob" || ran(h, "close-session") != 1 || ran(h, "create-session") != 1 {
+				t.Errorf("sid %q, calls: %+v", sid, h.calls)
+			}
+			if h.describe != `{"id":"bob","owner":"bob","type":"virtual"}` {
+				t.Errorf("session left as %s", h.describe)
+			}
+		})
+	}
+
+	t.Run("close is waited for before creating", func(t *testing.T) {
+		h := newHost(`{"id":"bob","owner":"alice","type":"virtual"}`)
+		h.closeTakes = 3
+		if _, err := mgr(h).EnsureSession(context.Background(), "bob"); err != nil {
+			t.Fatal(err)
+		}
+		if ran(h, "create-session") != 1 {
+			t.Errorf("expected one create after the session was gone, calls: %+v", h.calls)
+		}
+	})
+
+	t.Run("close fails -> error, session not used", func(t *testing.T) {
+		h := newHost(`{"id":"bob","owner":"alice","type":"virtual"}`)
+		h.closeErr = errors.New("exit status 1")
+		if sid, err := mgr(h).EnsureSession(context.Background(), "bob"); err == nil {
+			t.Fatalf("got session %q, want error", sid)
+		}
+	})
+
+	t.Run("session never goes away -> error, session not used", func(t *testing.T) {
+		h := newHost(`{"id":"bob","owner":"alice","type":"virtual"}`)
+		h.closeTakes = 1 << 30
+		if sid, err := mgr(h).EnsureSession(context.Background(), "bob"); err == nil {
+			t.Fatalf("got session %q, want error", sid)
+		}
+		if ran(h, "create-session") != 0 {
+			t.Error("must not create while the other session is still there")
+		}
+	})
+
+	// A description without the facts to decide is neither trusted nor closed:
+	// closing would end a desktop that may be the user's own.
+	undecidable := map[string]string{
+		"not JSON":       `Session: 'bob'`,
+		"no owner field": `{"id":"bob","type":"virtual"}`,
+		"no type field":  `{"id":"bob","owner":"bob"}`,
+		"no id field":    `{"owner":"bob","type":"virtual"}`,
+		"empty object":   `{}`,
+	}
+	for name, describe := range undecidable {
+		t.Run(name+" -> error, session neither used nor closed", func(t *testing.T) {
+			h := newHost(describe)
+			if sid, err := mgr(h).EnsureSession(context.Background(), "bob"); err == nil {
+				t.Fatalf("got session %q, want error", sid)
+			}
+			if ran(h, "close-session") != 0 || ran(h, "create-session") != 0 {
+				t.Errorf("must not touch the session, calls: %+v", h.calls)
+			}
+		})
+	}
+
+	t.Run("describe asks for JSON", func(t *testing.T) {
+		h := newHost("")
+		if _, err := mgr(h).EnsureSession(context.Background(), "bob"); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"describe-session", "bob", "-j"}
+		if got := h.argsOf("dcv"); !slices.Equal(got, want) {
+			t.Errorf("describe args = %v, want %v", got, want)
+		}
+	})
 }
 
 func TestManager_EnsureSession(t *testing.T) {
