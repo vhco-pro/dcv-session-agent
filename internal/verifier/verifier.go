@@ -17,12 +17,14 @@ package verifier
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -37,6 +39,9 @@ import (
 // "execute the token" safe.
 var stsHostRE = regexp.MustCompile(
 	`^sts(\.[a-z]{2}(-[a-z]+)+-[0-9]+)?\.amazonaws\.com$|^sts\.cn-[a-z]+-[0-9]+\.amazonaws\.com\.cn$`)
+
+// now is the clock; tests replace it.
+var now = time.Now
 
 // allowPort lets tests point the verifier at a local server on a random port.
 var allowPort = false
@@ -53,22 +58,44 @@ type getCallerIdentityResponse struct {
 // session. It mirrors the client's rule (see package identity).
 type MapIdentity func(arn string) (string, error)
 
+// WorkstationHeader is the request header that names the workstation a token
+// was made for. The client includes it in the signature; the verifier sends it
+// with its own id. STS checks the signature over the header as sent, so a token
+// made for another workstation fails there.
+const WorkstationHeader = "x-dcv-workstation"
+
+// MaxTokenLifetime is the longest validity a token may state for itself.
+const MaxTokenLifetime = 5 * time.Minute
+
+// clockSkew is how far ahead of this host's clock a signing time may be.
+const clockSkew = 2 * time.Minute
+
 // VerifyToken validates a presigned-GetCallerIdentity token and returns the
-// verified caller ARN. Before making any request it enforces that the token is
-// an HTTPS URL for the root path of an STS endpoint with the single action
-// GetCallerIdentity. The request it sends is built from those checked parts.
-func VerifyToken(ctx context.Context, client *http.Client, token string) (string, error) {
+// verified caller ARN. workstation is the id of the host the verifier runs on.
+//
+// Before making any request it enforces that the token is an HTTPS URL for the
+// root path of an STS endpoint with the single action GetCallerIdentity, that
+// it states a lifetime of at most MaxTokenLifetime that has not run out, and
+// that its signature covers the host and WorkstationHeader and nothing else.
+// The request it sends is built from those checked parts.
+//
+// The token is a credential until it expires, so no error returned here
+// contains it or any part of it.
+func VerifyToken(ctx context.Context, client *http.Client, workstation, token string) (string, error) {
+	if workstation == "" {
+		return "", fmt.Errorf("the verifier does not know its workstation id")
+	}
 	u, err := url.Parse(token)
 	if err != nil {
-		return "", fmt.Errorf("token is not a URL: %w", err)
+		return "", fmt.Errorf("token is not a URL")
 	}
 	if u.Scheme != "https" {
-		return "", fmt.Errorf("token must be https, got %q", u.Scheme)
+		return "", fmt.Errorf("token must be https")
 	}
 	// Host is case-insensitive (DNS); lowercase before matching the STS allowlist.
 	host := strings.ToLower(u.Hostname())
 	if !stsHostRE.MatchString(host) {
-		return "", fmt.Errorf("token endpoint %q is not an STS host", u.Hostname())
+		return "", fmt.Errorf("token endpoint is not an STS host")
 	}
 	if u.User != nil || u.Opaque != "" || u.Fragment != "" || (u.Port() != "" && !allowPort) {
 		return "", fmt.Errorf("token URL has parts an STS request does not have")
@@ -89,16 +116,30 @@ func VerifyToken(ctx context.Context, client *http.Client, token string) (string
 		return "", fmt.Errorf("token version is not 2011-06-15")
 	}
 
+	if err := checkLifetime(q); err != nil {
+		return "", err
+	}
+	// The signature must cover exactly the two headers the request will carry.
+	if h := q["X-Amz-SignedHeaders"]; len(h) != 1 || h[0] != "host;"+WorkstationHeader {
+		return "", fmt.Errorf("token is not signed for a workstation")
+	}
+
 	target := url.URL{Scheme: "https", Host: host, Path: "/", RawQuery: u.RawQuery}
 	if p := u.Port(); p != "" {
 		target.Host = host + ":" + p
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("token cannot be sent as a request")
 	}
+	req.Header.Set(WorkstationHeader, workstation)
 	resp, err := client.Do(req)
 	if err != nil {
+		// A *url.Error prints the request URL, which is the token. Keep the cause only.
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
 		return "", fmt.Errorf("re-executing token failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -113,11 +154,39 @@ func VerifyToken(ctx context.Context, client *http.Client, token string) (string
 	return out.Arn, nil
 }
 
+// checkLifetime requires one X-Amz-Date and one X-Amz-Expires, a lifetime of at
+// most MaxTokenLifetime, and a signing time that is neither past that lifetime
+// nor more than clockSkew ahead of this host's clock.
+func checkLifetime(q url.Values) error {
+	dates, expires := q["X-Amz-Date"], q["X-Amz-Expires"]
+	if len(dates) != 1 || len(expires) != 1 {
+		return fmt.Errorf("token does not state one signing time and one lifetime")
+	}
+	seconds, err := strconv.Atoi(expires[0])
+	if err != nil || seconds < 1 || time.Duration(seconds)*time.Second > MaxTokenLifetime {
+		return fmt.Errorf("token lifetime is not between 1 second and %s", MaxTokenLifetime)
+	}
+	signed, err := time.Parse("20060102T150405Z", dates[0])
+	if err != nil {
+		return fmt.Errorf("token signing time cannot be read")
+	}
+	t := now()
+	if signed.After(t.Add(clockSkew)) {
+		return fmt.Errorf("token signing time is in the future")
+	}
+	if t.After(signed.Add(time.Duration(seconds) * time.Second)) {
+		return fmt.Errorf("token has expired")
+	}
+	return nil
+}
+
 // Handler implements the DCV auth-token-verifier HTTP endpoint.
 type Handler struct {
 	Client *http.Client
-	Map    MapIdentity
-	Authz  authz.Authorizer // nil => allow any validated identity
+	// Workstation is the id of this host, which tokens must be made for.
+	Workstation string
+	Map         MapIdentity
+	Authz       authz.Authorizer // nil => allow any validated identity
 	// Account reports whether the provisioning backend accepts the local account
 	// of a mapped user as it is (session.Provisioner.CheckUser). nil => not asked.
 	Account func(ctx context.Context, username string) error
@@ -137,14 +206,14 @@ func NoRedirectClient(timeout time.Duration) *http.Client {
 
 // NewHandler builds a verifier Handler. A nil client uses a no-redirect client
 // and a nil logger discards logs.
-func NewHandler(client *http.Client, m MapIdentity, log *slog.Logger) *Handler {
+func NewHandler(client *http.Client, workstation string, m MapIdentity, log *slog.Logger) *Handler {
 	if client == nil {
 		client = NoRedirectClient(10 * time.Second)
 	}
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	return &Handler{Client: client, Map: m, Log: log}
+	return &Handler{Client: client, Workstation: workstation, Map: m, Log: log}
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -159,7 +228,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sessionID := r.PostForm.Get("sessionId")
 	token := r.PostForm.Get("authenticationToken")
 
-	arn, err := VerifyToken(r.Context(), h.Client, token)
+	arn, err := VerifyToken(r.Context(), h.Client, h.Workstation, token)
 	if err != nil {
 		h.Log.Warn("token rejected", "sessionId", sessionID, "err", err)
 		writeDeny(w, "invalid token")

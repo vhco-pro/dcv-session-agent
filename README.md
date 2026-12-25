@@ -63,6 +63,21 @@ Two HTTP surfaces, both reached only over the localhost SSM tunnel (never intern
 - **`/validate-authentication-token`** - the DCV [`auth-token-verifier`](https://docs.aws.amazon.com/dcv/latest/adminguide/external-authentication.html) endpoint. Implements the documented contract: form POST `sessionId&authenticationToken&clientAddress` → XML `<auth result="yes"><username>…</username></auth>`. Validates the presigned token by re-executing it against STS (with an SSRF guard restricting the URL to real STS endpoints).
 - **`/ensure-session`** - provisions the Linux user + home (pluggable `local` / `sssd` backend, auto-detected) and runs `dcv create-session --type virtual --owner <u> --user <u>` as root if the session isn't already up. **Authenticated by the same presigned token**, so a caller can only ever provision their own session. Called by the client *before* connecting, because DCV external auth bypasses PAM and there is no login hook to lazily create the session.
 
+### The token
+
+The token is a presigned `sts:GetCallerIdentity` URL that the client makes for one
+connection to one workstation:
+
+- It is valid for at most 5 minutes (`X-Amz-Expires`); the client uses 2.
+- Its signature covers the header `x-dcv-workstation`, set to the workstation's
+  EC2 instance id. The agent sends that header with its own instance id when it
+  runs the request, so STS refuses a token that was made for another workstation.
+
+The agent reads its instance id from instance metadata and does not start
+without it. Agent and client change together: an agent with these checks needs a
+client that signs the header (ssm-connect from the release that states this in
+its README), and that client needs an agent that sends it.
+
 ## Design principles
 
 - **Vanilla mode is the fallback.** A host can still be deployed in plain single-user (`ec2-user` + console session) mode; multi-user is opt-in. Nothing here runs on the vanilla path.

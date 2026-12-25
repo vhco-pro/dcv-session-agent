@@ -48,8 +48,15 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Tokens must be made for this workstation, named by its instance id.
+	workstation, _, err := imds.Instance(context.Background())
+	if err != nil || workstation == "" {
+		log.Error("cannot determine the workstation id", "err", err)
+		os.Exit(1)
+	}
+
 	// Verifier: validates a presigned sts:GetCallerIdentity token → username.
-	v := verifier.NewHandler(client, policy.Map, log)
+	v := verifier.NewHandler(client, workstation, policy.Map, log)
 
 	// Provisioning backend auto-detected (D1): directory-joined → sssd, else local.
 	prov := session.DetectProvisioner(context.Background(), session.DefaultRunner, log)
@@ -64,7 +71,7 @@ func main() {
 	// ensure-session is authenticated by the same token the verifier validates,
 	// so a caller can only provision their own session.
 	authn := func(ctx context.Context, token string) (string, error) {
-		arn, err := verifier.VerifyToken(ctx, client, token)
+		arn, err := verifier.VerifyToken(ctx, client, workstation, token)
 		if err != nil {
 			return "", err
 		}
@@ -108,6 +115,7 @@ func main() {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	log.Info("dcv-session-agent listening", "addr", addr, "provisioning", prov.Name(),
+		"workstation", workstation,
 		"allowedAccounts", strings.Join(policy.Accounts(), ","), "allowedRolePattern", policy.RolePattern(),
 		"idleTimeout", accountant.IdleTimeout, "idleInterval", accountant.Interval)
 	if err := srv.ListenAndServe(); err != nil {
