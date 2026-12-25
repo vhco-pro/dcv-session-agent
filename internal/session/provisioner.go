@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // minUserUID is the floor for a regular (non-system) account. The agent refuses
@@ -30,7 +31,7 @@ const ManagedGroup = "dcv-session-agent"
 // homeRoot is where user homes live. On the multi-user workstation this is a
 // SEPARATE, PERSISTENT volume that outlives the instance, while the OS root
 // (including /etc/passwd) is wiped and rebuilt on every instance replace. That
-// asymmetry is what makes UID adoption necessary — see adoptHomeOwner.
+// asymmetry is why account ids are recorded and reused — see chooseIDs.
 const homeRoot = "/home"
 
 // Runner executes a command and returns its combined output. It is the single
@@ -60,6 +61,10 @@ type Provisioner interface {
 type LocalProvisioner struct {
 	Run Runner
 	Log *slog.Logger
+	// IDs records the ids of every account, on the volume that holds the homes.
+	IDs *IDMap
+
+	mu sync.Mutex // one account is created at a time, so two never get the same ids
 }
 
 func (p *LocalProvisioner) Name() string { return "local" }
@@ -69,48 +74,125 @@ var errNoAccount = errors.New("no such account")
 
 // CheckUser accepts an existing regular account that this agent created.
 func (p *LocalProvisioner) CheckUser(ctx context.Context, username string) error {
+	_, err := p.existing(ctx, username)
+	return err
+}
+
+// existing returns the uid of an existing regular account that this agent
+// created. The error wraps errNoAccount when the host has no such account.
+func (p *LocalProvisioner) existing(ctx context.Context, username string) (uid int, err error) {
 	out, err := p.Run(ctx, "id", "-u", username)
 	if err != nil {
-		return fmt.Errorf("local: %q: %w", username, errNoAccount)
+		return 0, fmt.Errorf("local: %q: %w", username, errNoAccount)
 	}
 	// Refuse a system/service account (UID < 1000) and any account this agent
 	// did not create.
 	uid, perr := strconv.Atoi(strings.TrimSpace(string(out)))
 	if perr != nil || uid < minUserUID {
-		return fmt.Errorf("local: refusing to use existing non-regular account %q (uid %q)", username, strings.TrimSpace(string(out)))
+		return 0, fmt.Errorf("local: refusing to use existing non-regular account %q (uid %q)", username, strings.TrimSpace(string(out)))
 	}
 	groups, err := p.Run(ctx, "id", "-nG", username)
 	if err != nil {
-		return fmt.Errorf("local: reading groups of %q: %w", username, err)
+		return 0, fmt.Errorf("local: reading groups of %q: %w", username, err)
 	}
 	if !slices.Contains(strings.Fields(string(groups)), ManagedGroup) {
-		return fmt.Errorf("local: refusing to use existing account %q: it is not in group %q", username, ManagedGroup)
+		return 0, fmt.Errorf("local: refusing to use existing account %q: it is not in group %q", username, ManagedGroup)
 	}
-	return nil
+	return uid, nil
 }
 
 // EnsureUser creates the user with a home directory and shell if absent. No
 // password is ever set — identity is proven by the AWS token, not a secret
 // (spec NF-01).
 func (p *LocalProvisioner) EnsureUser(ctx context.Context, username string) error {
-	if err := p.CheckUser(ctx, username); !errors.Is(err, errNoAccount) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if uid, err := p.existing(ctx, username); !errors.Is(err, errNoAccount) {
+		if err == nil {
+			p.record(ctx, username, uid)
+		}
 		return err // usable as it is (nil), or exists and is refused
 	}
 	if err := p.ensureManagedGroup(ctx); err != nil {
 		return err
 	}
-	args := []string{"--create-home", "--shell", "/bin/bash", "--groups", ManagedGroup}
-	if uid, gid, ok := p.adoptHomeOwner(ctx, username); ok {
-		args = append(args, "--uid", uid, "--gid", gid)
+	known, err := p.IDs.Load()
+	if err != nil {
+		return fmt.Errorf("local: %w", err)
+	}
+	st, err := p.readHostState(ctx)
+	if err != nil {
+		return err
+	}
+	ids, notes, err := chooseIDs(username, known, st)
+	for _, n := range notes {
+		p.Log.Warn(n, "user", username)
+	}
+	if err != nil {
+		return err
+	}
+	// Record before creating, so a replace between the two cannot lose the ids.
+	// A record that cannot be written means no account: ids nobody remembers
+	// are what this exists to prevent.
+	if err := p.IDs.Put(username, ids.UID, ids.GID); err != nil {
+		return fmt.Errorf("local: %w", err)
+	}
+	// useradd --gid requires the group to exist already. chooseIDs only returns
+	// a gid that is free or already this user's own group.
+	createdGroup := false
+	if _, ok := st.groups[ids.GID]; !ok {
+		if out, err := p.Run(ctx, "groupadd", "--gid", strconv.Itoa(ids.GID), "--", username); err != nil {
+			return fmt.Errorf("local: groupadd %q: %w (%s)", username, err, out)
+		}
+		createdGroup = true
 	}
 	// `--` terminates options so a username can never be parsed as a flag (defense
 	// in depth; the identity layer already requires it to start with a letter).
-	args = append(args, "--", username)
+	args := []string{
+		"--create-home", "--shell", "/bin/bash", "--groups", ManagedGroup,
+		"--uid", strconv.Itoa(ids.UID), "--gid", strconv.Itoa(ids.GID), "--", username,
+	}
 	if out, err := p.Run(ctx, "useradd", args...); err != nil {
+		if createdGroup {
+			// Do not leave a group behind that the next attempt would trip over.
+			if gout, gerr := p.Run(ctx, "groupdel", "--", username); gerr != nil {
+				p.Log.Warn("could not remove the group of a failed account", "user", username, "err", gerr, "out", string(gout))
+			}
+		}
 		return fmt.Errorf("local: useradd %q: %w (%s)", username, err, out)
 	}
-	p.Log.Info("created local user", "user", username)
+	p.Log.Info("created local user", "user", username, "uid", ids.UID, "gid", ids.GID)
 	return nil
+}
+
+// record stores the ids of an existing account that is not in the id map yet,
+// so a host that ran an earlier version fills the map before its next replace.
+// Best effort: it never blocks the login of an account that is already there.
+func (p *LocalProvisioner) record(ctx context.Context, username string, uid int) {
+	if p.IDs == nil {
+		return
+	}
+	out, err := p.Run(ctx, "id", "-g", username)
+	gid, perr := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil || perr != nil {
+		return
+	}
+	known, err := p.IDs.Load()
+	if err != nil {
+		p.Log.Error("could not read account ids", "err", err)
+		return
+	}
+	if have, ok := known[username]; ok {
+		if have != (IDs{uid, gid}) {
+			p.Log.Warn("account ids differ from the recorded ones", "user", username,
+				"uid", uid, "gid", gid, "recordedUID", have.UID, "recordedGID", have.GID)
+		}
+		return
+	}
+	if err := p.IDs.Put(username, uid, gid); err != nil {
+		p.Log.Warn("could not record account ids", "user", username, "err", err)
+	}
 }
 
 // ensureManagedGroup creates ManagedGroup if the host does not have it yet.
@@ -127,58 +209,6 @@ func (p *LocalProvisioner) ensureManagedGroup(ctx context.Context) error {
 		return nil
 	}
 	return fmt.Errorf("local: groupadd %q: %w (%s)", ManagedGroup, err, out)
-}
-
-// adoptHomeOwner returns the uid/gid that a leftover home directory is already
-// owned by, so a recreated account reclaims its own files.
-//
-// Why this exists: /home is a persistent volume but /etc/passwd is not, so after
-// an instance replace `useradd` hands out UIDs in *connect order*. Change who
-// logs in first and everyone shifts by one. useradd will not chown an existing
-// home (it only warns "the home directory already exists"), so the user lands on
-// a home they cannot write and someone else silently inherits their files.
-// Adopting the directory's ownership makes the persisted home the source of
-// truth and is self-healing for accounts nobody enumerated in advance.
-//
-// Returns ok=false whenever adoption would be unsafe or pointless; the caller
-// then lets useradd pick a UID as before. Adoption is best-effort by design: a
-// user who cannot log in at all is worse than one with a shifted UID, so every
-// failure path here degrades rather than blocks.
-func (p *LocalProvisioner) adoptHomeOwner(ctx context.Context, username string) (uid, gid string, ok bool) {
-	home := homeRoot + "/" + username
-	out, err := p.Run(ctx, "stat", "-c", "%u:%g", home)
-	if err != nil {
-		return "", "", false // no leftover home — nothing to adopt
-	}
-	owner, group, found := strings.Cut(strings.TrimSpace(string(out)), ":")
-	if !found {
-		return "", "", false
-	}
-	n, err := strconv.Atoi(owner)
-	if err != nil || n < minUserUID {
-		// Never adopt a system/service UID: a root-owned home would otherwise
-		// escalate the new account straight past the minUserUID guard above.
-		p.Log.Warn("not adopting home ownership", "user", username, "uid", owner, "reason", "not a regular uid")
-		return "", "", false
-	}
-	// Only adopt a UID nobody else holds. If it is taken, the persisted state is
-	// already inconsistent; log it loudly and fall back rather than refusing to
-	// create the account (which would lock the user out entirely).
-	if _, err := p.Run(ctx, "getent", "passwd", owner); err == nil {
-		p.Log.Warn("home uid already in use by another account; not adopting",
-			"user", username, "home", home, "uid", owner)
-		return "", "", false
-	}
-	// useradd --gid requires the group to exist already.
-	if _, err := p.Run(ctx, "getent", "group", group); err != nil {
-		if out, err := p.Run(ctx, "groupadd", "--gid", group, "--", username); err != nil {
-			p.Log.Warn("could not recreate group for adopted home; not adopting",
-				"user", username, "gid", group, "err", err, "out", string(out))
-			return "", "", false
-		}
-	}
-	p.Log.Info("adopting uid/gid from persisted home", "user", username, "home", home, "uid", owner, "gid", group)
-	return owner, group, true
 }
 
 // SSSDProvisioner resolves users from a joined directory (AWS IAM Identity
@@ -212,5 +242,5 @@ func DetectProvisioner(ctx context.Context, run Runner, log *slog.Logger) Provis
 		return &SSSDProvisioner{Run: run, Log: log}
 	}
 	log.Info("provisioning backend auto-detected", "backend", "local")
-	return &LocalProvisioner{Run: run, Log: log}
+	return &LocalProvisioner{Run: run, Log: log, IDs: &IDMap{Path: DefaultIDMapPath}}
 }
