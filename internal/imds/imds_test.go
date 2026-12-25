@@ -82,3 +82,34 @@ func TestAccountID_Failures(t *testing.T) {
 		}
 	})
 }
+
+// The metadata service is always reached directly. A proxy configured in the
+// service's environment must not get to answer for it.
+func TestClientUsesNoProxy(t *testing.T) {
+	tr, ok := newClient().Transport.(*http.Transport)
+	if !ok || tr.Proxy != nil {
+		t.Errorf("transport = %#v, want an *http.Transport with no proxy function", newClient().Transport)
+	}
+}
+
+func TestDoesNotFollowRedirects(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"accountId":"999999999999"}`))
+	}))
+	defer other.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/token" {
+			_, _ = w.Write([]byte("tok"))
+			return
+		}
+		http.Redirect(w, r, other.URL, http.StatusFound)
+	}))
+	defer srv.Close()
+	prev := base
+	base = srv.URL
+	t.Cleanup(func() { base = prev })
+
+	if got, err := AccountID(context.Background()); err == nil {
+		t.Errorf("got %q, want error", got)
+	}
+}

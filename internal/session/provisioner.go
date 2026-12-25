@@ -6,6 +6,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os/exec"
@@ -49,6 +50,9 @@ func DefaultRunner(ctx context.Context, name string, args ...string) ([]byte, er
 type Provisioner interface {
 	// EnsureUser makes username a usable local account with a home directory.
 	EnsureUser(ctx context.Context, username string) error
+	// CheckUser reports whether username is an account EnsureUser would use as
+	// it is. It only reads: it never creates or changes an account.
+	CheckUser(ctx context.Context, username string) error
 	// Name is the backend identifier ("local" | "sssd").
 	Name() string
 }
@@ -65,6 +69,31 @@ type LocalProvisioner struct {
 
 func (p *LocalProvisioner) Name() string { return "local" }
 
+// errNoAccount means the host has no account of that name.
+var errNoAccount = errors.New("no such account")
+
+// CheckUser accepts an existing regular account that this agent created.
+func (p *LocalProvisioner) CheckUser(ctx context.Context, username string) error {
+	out, err := p.Run(ctx, "id", "-u", username)
+	if err != nil {
+		return fmt.Errorf("local: %q: %w", username, errNoAccount)
+	}
+	// Refuse a system/service account (UID < 1000) and any account this agent
+	// did not create.
+	uid, perr := strconv.Atoi(strings.TrimSpace(string(out)))
+	if perr != nil || uid < minUserUID {
+		return fmt.Errorf("local: refusing to use existing non-regular account %q (uid %q)", username, strings.TrimSpace(string(out)))
+	}
+	groups, err := p.Run(ctx, "id", "-nG", username)
+	if err != nil {
+		return fmt.Errorf("local: reading groups of %q: %w", username, err)
+	}
+	if !slices.Contains(strings.Fields(string(groups)), ManagedGroup) {
+		return fmt.Errorf("local: refusing to use existing account %q: it is not in group %q", username, ManagedGroup)
+	}
+	return nil
+}
+
 // EnsureUser creates the user with a home directory and shell if absent. No
 // password is ever set — identity is proven by the AWS token, not a secret
 // (spec NF-01).
@@ -72,22 +101,11 @@ func (p *LocalProvisioner) EnsureUser(ctx context.Context, username string) erro
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if out, err := p.Run(ctx, "id", "-u", username); err == nil {
-		// Already exists: refuse a system/service account (UID < 1000) and any
-		// account this agent did not create.
-		uid, perr := strconv.Atoi(strings.TrimSpace(string(out)))
-		if perr != nil || uid < minUserUID {
-			return fmt.Errorf("local: refusing to use existing non-regular account %q (uid %q)", username, strings.TrimSpace(string(out)))
+	if err := p.CheckUser(ctx, username); !errors.Is(err, errNoAccount) {
+		if err == nil {
+			p.record(ctx, username)
 		}
-		groups, err := p.Run(ctx, "id", "-nG", username)
-		if err != nil {
-			return fmt.Errorf("local: reading groups of %q: %w", username, err)
-		}
-		if !slices.Contains(strings.Fields(string(groups)), ManagedGroup) {
-			return fmt.Errorf("local: refusing to use existing account %q: it is not in group %q", username, ManagedGroup)
-		}
-		p.record(ctx, username, uid)
-		return nil
+		return err // usable as it is (nil), or exists and is refused
 	}
 	if err := p.ensureManagedGroup(ctx); err != nil {
 		return err
@@ -122,8 +140,13 @@ func (p *LocalProvisioner) EnsureUser(ctx context.Context, username string) erro
 // record stores the ids of an existing account that is not in the id map yet,
 // so a host that ran an earlier version fills the map before its next replace.
 // Best effort: it never blocks a login.
-func (p *LocalProvisioner) record(ctx context.Context, username string, uid int) {
+func (p *LocalProvisioner) record(ctx context.Context, username string) {
 	if p.IDs == nil {
+		return
+	}
+	out, err := p.Run(ctx, "id", "-u", username)
+	uid, perr := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil || perr != nil {
 		return
 	}
 	known, err := p.IDs.Load()
@@ -137,7 +160,7 @@ func (p *LocalProvisioner) record(ctx context.Context, username string, uid int)
 		}
 		return
 	}
-	out, err := p.Run(ctx, "id", "-g", username)
+	out, err = p.Run(ctx, "id", "-g", username)
 	gid, perr := strconv.Atoi(strings.TrimSpace(string(out)))
 	if err != nil || perr != nil {
 		return
@@ -267,10 +290,15 @@ func (p *LocalProvisioner) ensureManagedGroup(ctx context.Context) error {
 	if _, err := p.Run(ctx, "getent", "group", ManagedGroup); err == nil {
 		return nil
 	}
-	if out, err := p.Run(ctx, "groupadd", "--system", "--", ManagedGroup); err != nil {
-		return fmt.Errorf("local: groupadd %q: %w (%s)", ManagedGroup, err, out)
+	out, err := p.Run(ctx, "groupadd", "--system", "--", ManagedGroup)
+	if err == nil {
+		return nil
 	}
-	return nil
+	// Another request may have created it in the meantime.
+	if _, gerr := p.Run(ctx, "getent", "group", ManagedGroup); gerr == nil {
+		return nil
+	}
+	return fmt.Errorf("local: groupadd %q: %w (%s)", ManagedGroup, err, out)
 }
 
 // SSSDProvisioner resolves users from a joined directory (AWS IAM Identity
@@ -283,6 +311,11 @@ type SSSDProvisioner struct {
 }
 
 func (p *SSSDProvisioner) Name() string { return "sssd" }
+
+// CheckUser is the same test as EnsureUser: the directory must resolve the user.
+func (p *SSSDProvisioner) CheckUser(ctx context.Context, username string) error {
+	return p.EnsureUser(ctx, username)
+}
 
 func (p *SSSDProvisioner) EnsureUser(ctx context.Context, username string) error {
 	if _, err := p.Run(ctx, "getent", "passwd", username); err != nil {

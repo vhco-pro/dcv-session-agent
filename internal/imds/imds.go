@@ -52,8 +52,19 @@ func AccountID(ctx context.Context) (string, error) {
 	return out.AccountID, nil
 }
 
+// newClient returns a client that talks to the metadata address directly: no
+// proxy from the environment and no redirects, so nothing but the metadata
+// service itself can answer.
+func newClient() *http.Client {
+	return &http.Client{
+		Timeout:       3 * time.Second,
+		Transport:     &http.Transport{Proxy: nil},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
 func session(ctx context.Context) (*http.Client, string, error) {
-	client := &http.Client{Timeout: 3 * time.Second}
+	client := newClient()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, base+"/api/token", nil)
 	if err != nil {
 		return nil, "", err
@@ -64,7 +75,10 @@ func session(ctx context.Context) (*http.Client, string, error) {
 		return nil, "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	if err != nil {
+		return nil, "", fmt.Errorf("imds token request: %w", err)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, "", fmt.Errorf("imds token request returned %d", resp.StatusCode)
 	}
@@ -82,7 +96,10 @@ func get(ctx context.Context, client *http.Client, token, path string) (string, 
 		return "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	if err != nil {
+		return "", fmt.Errorf("imds %s: %w", path, err)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("imds %s returned %d", path, resp.StatusCode)
 	}

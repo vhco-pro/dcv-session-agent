@@ -76,8 +76,17 @@ func VerifyToken(ctx context.Context, client *http.Client, token string) (string
 	if u.Path != "" && u.Path != "/" {
 		return "", fmt.Errorf("token path is not the STS root")
 	}
-	if a := u.Query()["Action"]; len(a) != 1 || a[0] != "GetCallerIdentity" {
+	// Parse strictly: the query is sent as given, so a part this check cannot
+	// read must not be there.
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return "", fmt.Errorf("token query cannot be parsed")
+	}
+	if a := q["Action"]; len(a) != 1 || a[0] != "GetCallerIdentity" {
 		return "", fmt.Errorf("token action is not GetCallerIdentity")
+	}
+	if v := q["Version"]; len(v) != 1 || v[0] != "2011-06-15" {
+		return "", fmt.Errorf("token version is not 2011-06-15")
 	}
 
 	target := url.URL{Scheme: "https", Host: host, Path: "/", RawQuery: u.RawQuery}
@@ -109,7 +118,10 @@ type Handler struct {
 	Client *http.Client
 	Map    MapIdentity
 	Authz  authz.Authorizer // nil => allow any validated identity
-	Log    *slog.Logger
+	// Account reports whether the provisioning backend accepts the local account
+	// of a mapped user as it is (session.Provisioner.CheckUser). nil => not asked.
+	Account func(ctx context.Context, username string) error
+	Log     *slog.Logger
 }
 
 // NoRedirectClient returns an http.Client that NEVER follows redirects — the
@@ -162,6 +174,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.Authz != nil {
 		if ok, err := h.Authz.Allowed(r.Context(), user); err != nil || !ok {
 			h.Log.Warn("authorization denied", "user", user, "err", err)
+			writeDeny(w, "not authorized for this workstation")
+			return
+		}
+	}
+	if h.Account != nil {
+		if err := h.Account(r.Context(), user); err != nil {
+			h.Log.Warn("local account refused", "user", user, "err", err)
 			writeDeny(w, "not authorized for this workstation")
 			return
 		}

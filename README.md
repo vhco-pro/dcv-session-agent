@@ -88,13 +88,27 @@ All configuration is environment variables on the unit (`DSA_` = **D**cv
 | `DSA_IDLE_INTERVAL` | `1m` | How often idle is sampled. |
 | `DSA_PROVISIONING` | auto | User backend: `local` (useradd) or `sssd` (directory). Auto-detected; set to override. |
 | `DSA_ALLOWED_ACCOUNTS` | the instance's own account | Comma-separated AWS account ids whose sessions are accepted. Read from instance metadata when unset; the agent does not start if neither is available. |
-| `DSA_ALLOWED_ROLE_PATTERN` | `^AWSReservedSSO_` | Regular expression the caller's role name must match. The default accepts IAM Identity Center permission-set roles. |
+| `DSA_ALLOWED_ROLE_PATTERN` | `^AWSReservedSSO_` | Regular expression the caller's role name must match. It is a search, so anchor it with `^` and `$`. The default accepts IAM Identity Center permission-set roles, where Identity Center sets the session name. List only roles whose session name the caller cannot choose: the session name becomes the Linux user. |
 | `DSA_AUTHZ` | allow all validated identities | Restrict who may get a session: `group:<name>` or `allowlist:<path>`. |
 | `DSA_USER_CPU_QUOTA` / `DSA_USER_MEMORY_MAX` / `DSA_USER_TASKS_MAX` | unset | Optional per-user systemd-slice resource caps. |
 
-The `local` backend adds every account it creates to the group `dcv-session-agent`
-and uses an existing account only when it is a member. To let the agent use an
-account that was created another way, add it: `usermod -aG dcv-session-agent <user>`.
+The `local` backend adds every account it creates to the group `dcv-session-agent`.
+It uses an existing account, and the verifier accepts a connection for it, only
+when the account is a member.
+
+**Upgrade step.** Accounts made by a version before this group existed are not
+members, so their owners are refused until an administrator adds them. Run this
+once per account (the first command is needed only if nobody has connected since
+the upgrade):
+
+```sh
+getent group dcv-session-agent || groupadd --system dcv-session-agent
+usermod -aG dcv-session-agent <user>
+```
+
+A host whose `/etc/passwd` is rebuilt on instance replace needs nothing: its
+accounts are created again by the new version. The same command lets the agent
+use an account that was created some other way.
 
 The `local` backend records the uid and gid of every account in
 `/home/.dcv-session-agent/ids` (root only). When `/home` is a volume that outlives
