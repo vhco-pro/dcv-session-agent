@@ -1,0 +1,25 @@
+# Socket unit for the multi-user DCV on-box agent.
+# Install: copy next to dcv-session-agent.service in /etc/systemd/system/, then
+# follow the cutover steps in the README.
+#
+# systemd binds the agent's port here, early in boot (sockets.target), and holds
+# it for as long as this unit is active: while the service starts, stops,
+# restarts or keeps failing. The service receives the listening socket; it never
+# binds the port itself. Stopping or restarting THIS unit releases the port, so
+# routine updates restart the service only.
+
+[Unit]
+Description=Multi-user Amazon DCV workstation agent (listening socket)
+
+[Socket]
+# Loopback only; the agent refuses any other address. Keep in step with the
+# auth-token-verifier URL in dcv.conf.
+ListenStream=127.0.0.1:8444
+# One service instance takes every connection.
+Accept=no
+# Never give the port up because connections arrive quickly: with the default
+# trigger limit systemd would fail this unit and close the socket.
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=sockets.target
