@@ -54,6 +54,10 @@ func DefaultStdoutRunner(ctx context.Context, name string, args ...string) ([]by
 }
 
 // lockUser takes the lock for username and returns the function that releases it.
+// The wait does not watch the request's context: a CheckSession from the token
+// verifier can wait behind an EnsureSession that is closing a session (up to
+// closeChecks waits plus the commands), and the connection it belongs to may
+// time out meanwhile. That is accepted; the next connection finds the result.
 func (m *Manager) lockUser(username string) func() {
 	mu, _ := m.users.LoadOrStore(username, &sync.Mutex{})
 	mu.(*sync.Mutex).Lock()
