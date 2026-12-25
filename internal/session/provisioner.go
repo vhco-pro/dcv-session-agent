@@ -6,9 +6,11 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -17,6 +19,13 @@ import (
 // to provision or adopt any account below it, so a username that slipped past the
 // identity-mapping guard can never land a colleague in a system/service account.
 const minUserUID = 1000
+
+// ManagedGroup marks the accounts this agent created. LocalProvisioner adds
+// every account it creates to it and uses an existing account only when it is a
+// member, so an account that was on the host for another purpose is never handed
+// to a caller with a matching name. To let the agent use an account that was
+// created some other way, an administrator adds it to this group.
+const ManagedGroup = "dcv-session-agent"
 
 // homeRoot is where user homes live. On the multi-user workstation this is a
 // SEPARATE, PERSISTENT volume that outlives the instance, while the OS root
@@ -40,6 +49,9 @@ func DefaultRunner(ctx context.Context, name string, args ...string) ([]byte, er
 type Provisioner interface {
 	// EnsureUser makes username a usable local account with a home directory.
 	EnsureUser(ctx context.Context, username string) error
+	// CheckUser reports whether username is an account EnsureUser would use as
+	// it is. It only reads: it never creates or changes an account.
+	CheckUser(ctx context.Context, username string) error
 	// Name is the backend identifier ("local" | "sssd").
 	Name() string
 }
@@ -52,19 +64,42 @@ type LocalProvisioner struct {
 
 func (p *LocalProvisioner) Name() string { return "local" }
 
+// errNoAccount means the host has no account of that name.
+var errNoAccount = errors.New("no such account")
+
+// CheckUser accepts an existing regular account that this agent created.
+func (p *LocalProvisioner) CheckUser(ctx context.Context, username string) error {
+	out, err := p.Run(ctx, "id", "-u", username)
+	if err != nil {
+		return fmt.Errorf("local: %q: %w", username, errNoAccount)
+	}
+	// Refuse a system/service account (UID < 1000) and any account this agent
+	// did not create.
+	uid, perr := strconv.Atoi(strings.TrimSpace(string(out)))
+	if perr != nil || uid < minUserUID {
+		return fmt.Errorf("local: refusing to use existing non-regular account %q (uid %q)", username, strings.TrimSpace(string(out)))
+	}
+	groups, err := p.Run(ctx, "id", "-nG", username)
+	if err != nil {
+		return fmt.Errorf("local: reading groups of %q: %w", username, err)
+	}
+	if !slices.Contains(strings.Fields(string(groups)), ManagedGroup) {
+		return fmt.Errorf("local: refusing to use existing account %q: it is not in group %q", username, ManagedGroup)
+	}
+	return nil
+}
+
 // EnsureUser creates the user with a home directory and shell if absent. No
 // password is ever set — identity is proven by the AWS token, not a secret
 // (spec NF-01).
 func (p *LocalProvisioner) EnsureUser(ctx context.Context, username string) error {
-	if out, err := p.Run(ctx, "id", "-u", username); err == nil {
-		// Already exists — refuse to adopt a system/service account (UID < 1000).
-		uid, perr := strconv.Atoi(strings.TrimSpace(string(out)))
-		if perr != nil || uid < minUserUID {
-			return fmt.Errorf("local: refusing to use existing non-regular account %q (uid %q)", username, strings.TrimSpace(string(out)))
-		}
-		return nil
+	if err := p.CheckUser(ctx, username); !errors.Is(err, errNoAccount) {
+		return err // usable as it is (nil), or exists and is refused
 	}
-	args := []string{"--create-home", "--shell", "/bin/bash"}
+	if err := p.ensureManagedGroup(ctx); err != nil {
+		return err
+	}
+	args := []string{"--create-home", "--shell", "/bin/bash", "--groups", ManagedGroup}
 	if uid, gid, ok := p.adoptHomeOwner(ctx, username); ok {
 		args = append(args, "--uid", uid, "--gid", gid)
 	}
@@ -76,6 +111,22 @@ func (p *LocalProvisioner) EnsureUser(ctx context.Context, username string) erro
 	}
 	p.Log.Info("created local user", "user", username)
 	return nil
+}
+
+// ensureManagedGroup creates ManagedGroup if the host does not have it yet.
+func (p *LocalProvisioner) ensureManagedGroup(ctx context.Context) error {
+	if _, err := p.Run(ctx, "getent", "group", ManagedGroup); err == nil {
+		return nil
+	}
+	out, err := p.Run(ctx, "groupadd", "--system", "--", ManagedGroup)
+	if err == nil {
+		return nil
+	}
+	// Another request may have created it in the meantime.
+	if _, gerr := p.Run(ctx, "getent", "group", ManagedGroup); gerr == nil {
+		return nil
+	}
+	return fmt.Errorf("local: groupadd %q: %w (%s)", ManagedGroup, err, out)
 }
 
 // adoptHomeOwner returns the uid/gid that a leftover home directory is already
@@ -140,6 +191,11 @@ type SSSDProvisioner struct {
 }
 
 func (p *SSSDProvisioner) Name() string { return "sssd" }
+
+// CheckUser is the same test as EnsureUser: the directory must resolve the user.
+func (p *SSSDProvisioner) CheckUser(ctx context.Context, username string) error {
+	return p.EnsureUser(ctx, username)
+}
 
 func (p *SSSDProvisioner) EnsureUser(ctx context.Context, username string) error {
 	if _, err := p.Run(ctx, "getent", "passwd", username); err != nil {

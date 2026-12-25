@@ -17,11 +17,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/vhco-pro/dcv-session-agent/internal/authz"
 	"github.com/vhco-pro/dcv-session-agent/internal/identity"
 	"github.com/vhco-pro/dcv-session-agent/internal/idle"
+	"github.com/vhco-pro/dcv-session-agent/internal/imds"
 	"github.com/vhco-pro/dcv-session-agent/internal/session"
 	"github.com/vhco-pro/dcv-session-agent/internal/verifier"
 )
@@ -39,8 +41,15 @@ func main() {
 	// must never follow a 30x to an unvalidated host (SSRF). See verifier.NoRedirectClient.
 	client := verifier.NoRedirectClient(10 * time.Second)
 
+	// Which verified callers map to a user: SSO sessions in the allowed accounts.
+	policy, err := callerPolicy(context.Background(), imds.AccountID)
+	if err != nil {
+		log.Error("cannot determine the allowed callers", "err", err)
+		os.Exit(1)
+	}
+
 	// Verifier: validates a presigned sts:GetCallerIdentity token → username.
-	v := verifier.NewHandler(client, identity.FromARN, log)
+	v := verifier.NewHandler(client, policy.Map, log)
 
 	// Provisioning backend auto-detected (D1): directory-joined → sssd, else local.
 	prov := session.DetectProvisioner(context.Background(), session.DefaultRunner, log)
@@ -59,7 +68,7 @@ func main() {
 		if err != nil {
 			return "", err
 		}
-		return identity.FromARN(arn)
+		return policy.Map(arn)
 	}
 	ensure := session.NewHandler(authn, mgr, log)
 
@@ -68,6 +77,8 @@ func main() {
 	// (token verify + ensure-session) enforce it.
 	authorizer := authz.Parse(os.Getenv("DSA_AUTHZ"), session.DefaultRunner)
 	v.Authz = authorizer
+	// A connection is accepted only for an account the backend would use as is.
+	v.Account = prov.CheckUser
 	ensure.Authz = authorizer
 
 	mux := http.NewServeMux()
@@ -97,11 +108,29 @@ func main() {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	log.Info("dcv-session-agent listening", "addr", addr, "provisioning", prov.Name(),
+		"allowedAccounts", strings.Join(policy.Accounts(), ","), "allowedRolePattern", policy.RolePattern(),
 		"idleTimeout", accountant.IdleTimeout, "idleInterval", accountant.Interval)
 	if err := srv.ListenAndServe(); err != nil {
 		log.Error("server exited", "err", err)
 		os.Exit(1)
 	}
+}
+
+// callerPolicy builds the identity policy from DSA_ALLOWED_ACCOUNTS and
+// DSA_ALLOWED_ROLE_PATTERN. With no account configured it allows the account
+// this instance runs in, which ownAccount reads from instance metadata. It
+// fails when neither is available, so the agent never starts without knowing
+// whose callers to accept.
+func callerPolicy(ctx context.Context, ownAccount func(context.Context) (string, error)) (identity.Policy, error) {
+	accounts := os.Getenv("DSA_ALLOWED_ACCOUNTS")
+	if accounts == "" {
+		own, err := ownAccount(ctx)
+		if err != nil {
+			return identity.Policy{}, fmt.Errorf("DSA_ALLOWED_ACCOUNTS is not set and the instance account could not be read: %w", err)
+		}
+		accounts = own
+	}
+	return identity.NewPolicy(accounts, os.Getenv("DSA_ALLOWED_ROLE_PATTERN"))
 }
 
 // loopbackOnly rejects any request whose source is not a loopback address. The
