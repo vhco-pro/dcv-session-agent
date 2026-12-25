@@ -29,17 +29,24 @@ import (
 	"github.com/vhco-pro/dcv-session-agent/internal/authz"
 )
 
-// stsHostRE matches only the legitimate STS regional or global endpoints. The
-// verifier must never re-execute an arbitrary URL supplied as a "token" — that
-// would be an SSRF primitive against anything the host can reach. This is the
-// gate that makes "execute the token" safe.
-var stsHostRE = regexp.MustCompile(`^sts(\.[a-z0-9-]+)?\.amazonaws\.com$`)
+// stsHostRE matches the STS endpoints and nothing else: the global endpoint, a
+// regional one (sts.<region>.amazonaws.com) and the China regional form. The
+// verifier must never run an arbitrary URL supplied as a "token"; that would be
+// an SSRF primitive against anything the host can reach, and any other host
+// under amazonaws.com is a different service. This is the gate that makes
+// "execute the token" safe.
+var stsHostRE = regexp.MustCompile(
+	`^sts(\.[a-z]{2}(-[a-z]+)+-[0-9]+)?\.amazonaws\.com$|^sts\.cn-[a-z]+-[0-9]+\.amazonaws\.com\.cn$`)
+
+// allowPort lets tests point the verifier at a local server on a random port.
+var allowPort = false
 
 // maxBody caps how much of the STS response we read.
 const maxBody = 64 << 10
 
 type getCallerIdentityResponse struct {
-	Arn string `xml:"GetCallerIdentityResult>Arn"`
+	XMLName xml.Name `xml:"GetCallerIdentityResponse"`
+	Arn     string   `xml:"GetCallerIdentityResult>Arn"`
 }
 
 // MapIdentity turns a verified caller ARN into the Linux username that owns the
@@ -47,8 +54,9 @@ type getCallerIdentityResponse struct {
 type MapIdentity func(arn string) (string, error)
 
 // VerifyToken validates a presigned-GetCallerIdentity token and returns the
-// verified caller ARN. It enforces, before making any request, that the token is
-// an HTTPS GET to a real STS endpoint for Action=GetCallerIdentity.
+// verified caller ARN. Before making any request it enforces that the token is
+// an HTTPS URL for the root path of an STS endpoint with the single action
+// GetCallerIdentity. The request it sends is built from those checked parts.
 func VerifyToken(ctx context.Context, client *http.Client, token string) (string, error) {
 	u, err := url.Parse(token)
 	if err != nil {
@@ -58,14 +66,25 @@ func VerifyToken(ctx context.Context, client *http.Client, token string) (string
 		return "", fmt.Errorf("token must be https, got %q", u.Scheme)
 	}
 	// Host is case-insensitive (DNS); lowercase before matching the STS allowlist.
-	if !stsHostRE.MatchString(strings.ToLower(u.Hostname())) {
+	host := strings.ToLower(u.Hostname())
+	if !stsHostRE.MatchString(host) {
 		return "", fmt.Errorf("token endpoint %q is not an STS host", u.Hostname())
 	}
-	if u.Query().Get("Action") != "GetCallerIdentity" {
+	if u.User != nil || u.Opaque != "" || u.Fragment != "" || (u.Port() != "" && !allowPort) {
+		return "", fmt.Errorf("token URL has parts an STS request does not have")
+	}
+	if u.Path != "" && u.Path != "/" {
+		return "", fmt.Errorf("token path is not the STS root")
+	}
+	if a := u.Query()["Action"]; len(a) != 1 || a[0] != "GetCallerIdentity" {
 		return "", fmt.Errorf("token action is not GetCallerIdentity")
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, token, nil)
+	target := url.URL{Scheme: "https", Host: host, Path: "/", RawQuery: u.RawQuery}
+	if p := u.Port(); p != "" {
+		target.Host = host + ":" + p
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		return "", err
 	}

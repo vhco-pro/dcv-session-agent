@@ -2,6 +2,7 @@ package verifier
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -24,9 +25,10 @@ const stsXML = `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/
 // guard (which only allows real STS endpoints) is restored afterwards.
 func withAllowedHost(t *testing.T, host string) {
 	t.Helper()
-	prev := stsHostRE
+	prev, prevPort := stsHostRE, allowPort
 	stsHostRE = regexp.MustCompile("^" + regexp.QuoteMeta(host) + "$")
-	t.Cleanup(func() { stsHostRE = prev })
+	allowPort = true // the test server listens on a random port
+	t.Cleanup(func() { stsHostRE, allowPort = prev, prevPort })
 }
 
 func TestVerifyToken_RejectsNonSTSAndMalformed(t *testing.T) {
@@ -35,15 +37,34 @@ func TestVerifyToken_RejectsNonSTSAndMalformed(t *testing.T) {
 		"plain http":                "http://sts.eu-central-1.amazonaws.com/?Action=GetCallerIdentity",
 		"wrong action":              "https://sts.eu-central-1.amazonaws.com/?Action=AssumeRole",
 		"not a url":                 "::::",
+		"other aws service":         "https://sts.s3.amazonaws.com/?Action=GetCallerIdentity",
+		"other aws service, object": "https://sts.s3.amazonaws.com/reply.xml?Action=GetCallerIdentity",
+		"not a region":              "https://sts.execute-api.amazonaws.com/?Action=GetCallerIdentity",
+		"suffix on host":            "https://sts.amazonaws.com.example.com/?Action=GetCallerIdentity",
+		"china host, other region":  "https://sts.eu-west-1.amazonaws.com.cn/?Action=GetCallerIdentity",
+		"path":                      "https://sts.eu-central-1.amazonaws.com/other?Action=GetCallerIdentity",
+		"port":                      "https://sts.eu-central-1.amazonaws.com:8443/?Action=GetCallerIdentity",
+		"user info":                 "https://user@sts.eu-central-1.amazonaws.com/?Action=GetCallerIdentity",
+		"fragment":                  "https://sts.eu-central-1.amazonaws.com/?Action=GetCallerIdentity#x",
+		"two actions":               "https://sts.eu-central-1.amazonaws.com/?Action=GetCallerIdentity&Action=AssumeRole",
 	}
 	for name, token := range cases {
 		t.Run(name, func(t *testing.T) {
-			if _, err := VerifyToken(context.Background(), http.DefaultClient, token); err == nil {
+			// Every case must be refused before a request is made.
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				t.Errorf("request sent to %s", r.URL.Host)
+				return nil, errors.New("no request expected")
+			})}
+			if _, err := VerifyToken(context.Background(), client, token); err == nil {
 				t.Fatalf("expected rejection for %q, got nil", token)
 			}
 		})
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestVerifyToken_HappyPath(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -59,6 +80,67 @@ func TestVerifyToken_HappyPath(t *testing.T) {
 	}
 	if !strings.HasSuffix(arn, "alice@example.com") {
 		t.Errorf("arn = %q, want it to carry the role-session-name", arn)
+	}
+}
+
+func TestSTSHostPattern(t *testing.T) {
+	allowed := []string{
+		"sts.amazonaws.com",
+		"sts.eu-central-1.amazonaws.com",
+		"sts.us-gov-west-1.amazonaws.com",
+		"sts.ap-southeast-2.amazonaws.com",
+		"sts.cn-north-1.amazonaws.com.cn",
+	}
+	for _, h := range allowed {
+		if !stsHostRE.MatchString(h) {
+			t.Errorf("%q should be accepted", h)
+		}
+	}
+	refused := []string{
+		"sts.s3.amazonaws.com",
+		"sts.s3-accelerate.amazonaws.com",
+		"sts.cloudfront.amazonaws.com",
+		"sts.eu-central-1.s3.amazonaws.com",
+		"sts.amazonaws.com.cn",
+		"xsts.amazonaws.com",
+		"sts.amazonaws.com.",
+	}
+	for _, h := range refused {
+		if stsHostRE.MatchString(h) {
+			t.Errorf("%q should be refused", h)
+		}
+	}
+}
+
+// The reply is only trusted when it is a GetCallerIdentity response document.
+func TestVerifyToken_RejectsOtherDocuments(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<ListBucketResult><GetCallerIdentityResult><Arn>arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_x/alice</Arn></GetCallerIdentityResult></ListBucketResult>`))
+	}))
+	defer srv.Close()
+	withAllowedHost(t, mustHost(t, srv.URL))
+
+	if arn, err := VerifyToken(context.Background(), srv.Client(), srv.URL+"/?Action=GetCallerIdentity"); err == nil {
+		t.Fatalf("expected rejection, got ARN %q", arn)
+	}
+}
+
+// The request that is sent is built from the checked parts: root path, same query.
+func TestVerifyToken_SendsRootPathAndQuery(t *testing.T) {
+	var gotPath, gotQuery string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotQuery = r.URL.Path, r.URL.RawQuery
+		_, _ = w.Write([]byte(stsXML))
+	}))
+	defer srv.Close()
+	withAllowedHost(t, mustHost(t, srv.URL))
+
+	query := "Action=GetCallerIdentity&Version=2011-06-15&X-Amz-Signature=deadbeef"
+	if _, err := VerifyToken(context.Background(), srv.Client(), srv.URL+"?"+query); err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/" || gotQuery != query {
+		t.Errorf("sent path %q query %q, want / and %q", gotPath, gotQuery, query)
 	}
 }
 

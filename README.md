@@ -87,18 +87,25 @@ All configuration is environment variables on the unit (`DSA_` = **D**cv
 | `DSA_IDLE_TIMEOUT` | `30m` | Power the instance off after this long with zero DCV connections. `0` disables idle auto-stop. |
 | `DSA_IDLE_INTERVAL` | `1m` | How often idle is sampled. |
 | `DSA_PROVISIONING` | auto | User backend: `local` (useradd) or `sssd` (directory). Auto-detected; set to override. |
+| `DSA_ALLOWED_ACCOUNTS` | the instance's own account | Comma-separated AWS account ids whose sessions are accepted. Read from instance metadata when unset; the agent does not start if neither is available. |
+| `DSA_ALLOWED_ROLE_PATTERN` | `^AWSReservedSSO_` | Regular expression the caller's role name must match. The default accepts IAM Identity Center permission-set roles. |
 | `DSA_AUTHZ` | allow all validated identities | Restrict who may get a session: `group:<name>` or `allowlist:<path>`. |
 | `DSA_USER_CPU_QUOTA` / `DSA_USER_MEMORY_MAX` / `DSA_USER_TASKS_MAX` | unset | Optional per-user systemd-slice resource caps. |
+
+The `local` backend adds every account it creates to the group `dcv-session-agent`
+and uses an existing account only when it is a member. To let the agent use an
+account that was created another way, add it: `usermod -aG dcv-session-agent <user>`.
 
 ## Repository layout
 
 ```
 cmd/dcv-session-agent/   entrypoint (HTTP server wiring + idle accountant goroutine)
-internal/identity/       map verified STS ARN → Linux username (shared rule with the client)
+internal/identity/       accepted callers (account + role) and STS ARN → Linux username (shared rule with the client)
 internal/verifier/       DCV auth-token-verifier contract + presigned-token re-execution (SSRF-guarded)
 internal/session/        provisioning backends (local/sssd, auto-detected) + ensure-session + create-session + per-user limits
 internal/authz/          optional authorization rules (allow-all / group / allowlist)
 internal/idle/           host-wide idle accounting → instance auto-stop
+internal/imds/           instance id, region and account from instance metadata
 deploy/                  systemd unit
 ```
 

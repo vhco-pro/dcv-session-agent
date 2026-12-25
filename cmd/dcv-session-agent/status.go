@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/vhco-pro/dcv-session-agent/internal/identity"
 	"github.com/vhco-pro/dcv-session-agent/internal/session"
 )
 
@@ -22,6 +23,8 @@ type status struct {
 	Provisioning string
 	IdleTimeout  time.Duration
 	IdleInterval time.Duration
+	Accounts     string
+	RolePattern  string
 }
 
 func resolveStatus(ctx context.Context) status {
@@ -33,6 +36,8 @@ func resolveStatus(ctx context.Context) status {
 		Provisioning: prov.Name(),
 		IdleTimeout:  getDuration("DSA_IDLE_TIMEOUT", 30*time.Minute),
 		IdleInterval: getDuration("DSA_IDLE_INTERVAL", time.Minute),
+		Accounts:     getenv("DSA_ALLOWED_ACCOUNTS", "this instance's account"),
+		RolePattern:  getenv("DSA_ALLOWED_ROLE_PATTERN", identity.DefaultRolePattern),
 	}
 }
 
@@ -45,5 +50,6 @@ func (s status) String() string {
   listen:        %s
   provisioning:  %s   (auto-detected; override DSA_PROVISIONING)
   idle-stop:     %s
-`, s.Version, s.Platform, s.Addr, s.Provisioning, idle)
+  callers:       accounts %s, roles matching %s
+`, s.Version, s.Platform, s.Addr, s.Provisioning, idle, s.Accounts, s.RolePattern)
 }

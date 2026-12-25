@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -17,6 +18,13 @@ import (
 // to provision or adopt any account below it, so a username that slipped past the
 // identity-mapping guard can never land a colleague in a system/service account.
 const minUserUID = 1000
+
+// ManagedGroup marks the accounts this agent created. LocalProvisioner adds
+// every account it creates to it and uses an existing account only when it is a
+// member, so an account that was on the host for another purpose is never handed
+// to a caller with a matching name. To let the agent use an account that was
+// created some other way, an administrator adds it to this group.
+const ManagedGroup = "dcv-session-agent"
 
 // homeRoot is where user homes live. On the multi-user workstation this is a
 // SEPARATE, PERSISTENT volume that outlives the instance, while the OS root
@@ -57,14 +65,25 @@ func (p *LocalProvisioner) Name() string { return "local" }
 // (spec NF-01).
 func (p *LocalProvisioner) EnsureUser(ctx context.Context, username string) error {
 	if out, err := p.Run(ctx, "id", "-u", username); err == nil {
-		// Already exists — refuse to adopt a system/service account (UID < 1000).
+		// Already exists: refuse a system/service account (UID < 1000) and any
+		// account this agent did not create.
 		uid, perr := strconv.Atoi(strings.TrimSpace(string(out)))
 		if perr != nil || uid < minUserUID {
 			return fmt.Errorf("local: refusing to use existing non-regular account %q (uid %q)", username, strings.TrimSpace(string(out)))
 		}
+		groups, err := p.Run(ctx, "id", "-nG", username)
+		if err != nil {
+			return fmt.Errorf("local: reading groups of %q: %w", username, err)
+		}
+		if !slices.Contains(strings.Fields(string(groups)), ManagedGroup) {
+			return fmt.Errorf("local: refusing to use existing account %q: it is not in group %q", username, ManagedGroup)
+		}
 		return nil
 	}
-	args := []string{"--create-home", "--shell", "/bin/bash"}
+	if err := p.ensureManagedGroup(ctx); err != nil {
+		return err
+	}
+	args := []string{"--create-home", "--shell", "/bin/bash", "--groups", ManagedGroup}
 	if uid, gid, ok := p.adoptHomeOwner(ctx, username); ok {
 		args = append(args, "--uid", uid, "--gid", gid)
 	}
@@ -75,6 +94,17 @@ func (p *LocalProvisioner) EnsureUser(ctx context.Context, username string) erro
 		return fmt.Errorf("local: useradd %q: %w (%s)", username, err, out)
 	}
 	p.Log.Info("created local user", "user", username)
+	return nil
+}
+
+// ensureManagedGroup creates ManagedGroup if the host does not have it yet.
+func (p *LocalProvisioner) ensureManagedGroup(ctx context.Context) error {
+	if _, err := p.Run(ctx, "getent", "group", ManagedGroup); err == nil {
+		return nil
+	}
+	if out, err := p.Run(ctx, "groupadd", "--system", "--", ManagedGroup); err != nil {
+		return fmt.Errorf("local: groupadd %q: %w (%s)", ManagedGroup, err, out)
+	}
 	return nil
 }
 
