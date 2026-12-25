@@ -21,6 +21,9 @@ type fakeHost struct {
 	groups map[string]int    // group name -> gid
 	homes  map[string][2]int // name -> uid, gid owning /home/name
 	next   int               // what useradd would pick without --uid
+
+	failUseradd bool     // the next useradd fails after its checks
+	ran         []string // commands that change the host, in order
 }
 
 func newFakeHost() *fakeHost {
@@ -59,6 +62,9 @@ func flagValue(args []string, flag string) (string, bool) {
 
 func (h *fakeHost) run(_ context.Context, name string, args ...string) ([]byte, error) {
 	notFound := errors.New("exit status 2")
+	if name == "useradd" || name == "groupadd" || name == "groupdel" {
+		h.ran = append(h.ran, name+" "+strings.Join(args, " "))
+	}
 	switch name {
 	case "id":
 		uid, ok := h.passwd[args[len(args)-1]]
@@ -105,20 +111,17 @@ func (h *fakeHost) run(_ context.Context, name string, args ...string) ([]byte, 
 			}
 			return nil, notFound
 		}
-	case "stat":
-		o, ok := h.homes[filepath.Base(args[len(args)-1])]
-		if !ok {
-			return nil, notFound
-		}
-		return fmt.Appendf(nil, "%d:%d\n", o[0], o[1]), nil
 	case "find":
 		var b strings.Builder
-		for _, o := range h.homes {
-			fmt.Fprintf(&b, "%d:%d\n", o[0], o[1])
+		for n, o := range h.homes {
+			fmt.Fprintf(&b, "%d:%d:%s\n", o[0], o[1], n)
 		}
 		return []byte(b.String()), nil
 	case "groupadd":
 		gname := args[len(args)-1]
+		if _, exists := h.groups[gname]; exists {
+			return []byte("group exists"), errors.New("exit status 9")
+		}
 		gid := 900 + len(h.groups)
 		if v, ok := flagValue(args, "--gid"); ok {
 			gid, _ = strconv.Atoi(v)
@@ -127,6 +130,9 @@ func (h *fakeHost) run(_ context.Context, name string, args ...string) ([]byte, 
 			return []byte("gid in use"), errors.New("exit status 4")
 		}
 		h.groups[gname] = gid
+		return nil, nil
+	case "groupdel":
+		delete(h.groups, args[len(args)-1])
 		return nil, nil
 	case "useradd":
 		uname := args[len(args)-1]
@@ -140,8 +146,18 @@ func (h *fakeHost) run(_ context.Context, name string, args ...string) ([]byte, 
 		gid := uid
 		if v, ok := flagValue(args, "--gid"); ok {
 			gid, _ = strconv.Atoi(v)
+			if _, exists := h.groupOf(gid); !exists {
+				return []byte("group does not exist"), errors.New("exit status 6")
+			}
 		} else {
+			if _, exists := h.groups[uname]; exists {
+				return []byte("group exists"), errors.New("exit status 9")
+			}
 			h.groups[uname] = gid
+		}
+		if h.failUseradd {
+			h.failUseradd = false
+			return []byte("cannot lock /etc/passwd"), errors.New("exit status 1")
 		}
 		h.passwd[uname], h.gids[uname] = uid, gid
 		if uid >= h.next {
@@ -176,6 +192,35 @@ func (h *fakeHost) ownsOthersHome() string {
 	return ""
 }
 
+// created reports whether a command that changes the host ran with this prefix.
+func (h *fakeHost) created(prefix string) bool {
+	return slices.ContainsFunc(h.ran, func(c string) bool { return strings.HasPrefix(c, prefix) })
+}
+
+// sharedIDs reports the first uid or primary gid that two accounts hold.
+func (h *fakeHost) sharedIDs() string {
+	uids, gids := map[int]string{}, map[int]string{}
+	names := make([]string, 0, len(h.passwd))
+	for n := range h.passwd {
+		names = append(names, n)
+	}
+	slices.Sort(names)
+	for _, n := range names {
+		if o, dup := uids[h.passwd[n]]; dup {
+			return fmt.Sprintf("%s and %s share uid %d", o, n, h.passwd[n])
+		}
+		if o, dup := gids[h.gids[n]]; dup {
+			return fmt.Sprintf("%s and %s share primary gid %d", o, n, h.gids[n])
+		}
+		uids[h.passwd[n]], gids[h.gids[n]] = n, n
+	}
+	return ""
+}
+
+func localOn(h *fakeHost, path string) *LocalProvisioner {
+	return &LocalProvisioner{Run: h.run, Log: testLogger(), IDs: &IDMap{Path: path}}
+}
+
 func ensureAll(t *testing.T, p *LocalProvisioner, names ...string) {
 	t.Helper()
 	for _, n := range names {
@@ -198,17 +243,21 @@ func TestLocalProvisioner_IDsSurviveReplaceInAnyOrder(t *testing.T) {
 	for _, order := range orders {
 		t.Run(strings.Join(order, ","), func(t *testing.T) {
 			h := newFakeHost()
-			p := &LocalProvisioner{Run: h.run, Log: testLogger(), IDs: &IDMap{Path: filepath.Join(t.TempDir(), "state", "ids")}}
-			ensureAll(t, p, "alice", "bob")
+			path := filepath.Join(t.TempDir(), "state", "ids")
+			ensureAll(t, localOn(h, path), "alice", "bob")
 			alice, bob := h.passwd["alice"], h.passwd["bob"]
 
+			// The new instance starts a new agent; only the file carries over.
 			h.replace()
-			ensureAll(t, p, order...)
+			ensureAll(t, localOn(h, path), order...)
 
 			if h.passwd["alice"] != alice || h.passwd["bob"] != bob {
 				t.Errorf("ids changed: alice %d -> %d, bob %d -> %d", alice, h.passwd["alice"], bob, h.passwd["bob"])
 			}
 			if msg := h.ownsOthersHome(); msg != "" {
+				t.Error(msg)
+			}
+			if msg := h.sharedIDs(); msg != "" {
 				t.Error(msg)
 			}
 		})
@@ -236,37 +285,273 @@ func TestLocalProvisioner_NewAccountAvoidsOwnersOfExistingHomes(t *testing.T) {
 	}
 }
 
-// When the ids that own a home are held by another account, creating a second
-// owner would give one of them the other's files. The login is refused instead.
+// refused asserts that the account is not created and that the refusal came
+// before anything on the host was changed for it.
+func refused(t *testing.T, h *fakeHost, p *LocalProvisioner, name string) {
+	t.Helper()
+	before := len(h.ran)
+	if err := p.EnsureUser(context.Background(), name); err == nil {
+		t.Fatalf("EnsureUser(%s): expected refusal", name)
+	}
+	if _, exists := h.passwd[name]; exists {
+		t.Errorf("%s must not be created", name)
+	}
+	for _, c := range h.ran[before:] {
+		if !strings.Contains(c, ManagedGroup) {
+			t.Errorf("refusal must come before the host is changed, ran %q", c)
+		}
+	}
+}
+
+// When the uid that owns a home is held by another account, creating a second
+// holder would give one of them the other's files. The login is refused instead.
 func TestLocalProvisioner_RefusesWhenHomeOwnerIsAnotherAccount(t *testing.T) {
 	h := newFakeHost()
 	h.homes["alice"] = [2]int{1001, 1001}
 	h.passwd["mallory"], h.gids["mallory"], h.groups["mallory"] = 1001, 1001, 1001
-	p := &LocalProvisioner{Run: h.run, Log: testLogger(), IDs: &IDMap{Path: filepath.Join(t.TempDir(), "ids")}}
+	refused(t, h, localOn(h, filepath.Join(t.TempDir(), "ids")), "alice")
+}
 
-	if err := p.EnsureUser(context.Background(), "alice"); err == nil {
-		t.Fatal("expected refusal")
-	}
-	if _, created := h.passwd["alice"]; created {
-		t.Error("no account may be created")
+// The image's own account often has uid 1000. A returning user whose home is
+// owned by that uid must not become a second holder of it.
+func TestLocalProvisioner_RefusesHomeOwnedByImageAccount(t *testing.T) {
+	h := newFakeHost()
+	h.passwd["ec2-user"], h.gids["ec2-user"], h.groups["ec2-user"] = 1000, 1000, 1000
+	h.homes["ec2-user"] = [2]int{1000, 1000}
+	h.homes["alice"] = [2]int{1000, 1000}
+	refused(t, h, localOn(h, filepath.Join(t.TempDir(), "ids")), "alice")
+}
+
+// A host that already went through a connect-order shift has two homes owned by
+// one uid and no record. Neither user may be created with that uid, in either
+// order, and nothing about it may be written to the record.
+func TestLocalProvisioner_RefusesUIDThatOwnsTwoHomes(t *testing.T) {
+	for _, order := range [][]string{{"alice", "carol"}, {"carol", "alice"}} {
+		t.Run(strings.Join(order, ","), func(t *testing.T) {
+			h := newFakeHost()
+			h.homes["alice"] = [2]int{1001, 1001}
+			h.homes["carol"] = [2]int{1001, 1001}
+			h.homes["bob"] = [2]int{1002, 1002}
+			path := filepath.Join(t.TempDir(), "ids")
+			p := localOn(h, path)
+
+			for _, n := range order {
+				refused(t, h, p, n)
+			}
+			ensureAll(t, p, "bob") // an unaffected user still gets in
+			if h.passwd["bob"] != 1002 {
+				t.Errorf("bob uid = %d, want 1002", h.passwd["bob"])
+			}
+			rec, err := (&IDMap{Path: path}).Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := rec["alice"]; ok {
+				t.Errorf("the shared uid must not be recorded: %v", rec)
+			}
+			if _, ok := rec["carol"]; ok {
+				t.Errorf("the shared uid must not be recorded: %v", rec)
+			}
+		})
 	}
 }
 
-// A home whose group is a system group is not a reason to make that group the
-// account's primary group.
-func TestLocalProvisioner_DoesNotAdoptSystemGroup(t *testing.T) {
+// The same holds when the record names one of them: the recorded uid still owns
+// somebody else's home, so its account is not created until that is repaired.
+func TestLocalProvisioner_RefusesRecordedUIDThatOwnsAnotherHome(t *testing.T) {
 	h := newFakeHost()
-	h.homes["alice"] = [2]int{1001, 10}
-	h.groups["wheel"] = 10
-	p := &LocalProvisioner{Run: h.run, Log: testLogger(), IDs: &IDMap{Path: filepath.Join(t.TempDir(), "ids")}}
+	h.homes["alice"] = [2]int{1001, 1001}
+	h.homes["carol"] = [2]int{1001, 1005}
+	path := filepath.Join(t.TempDir(), "ids")
+	if err := (&IDMap{Path: path}).Put("alice", 1001, 1001); err != nil {
+		t.Fatal(err)
+	}
+	p := localOn(h, path)
+	refused(t, h, p, "alice")
+	refused(t, h, p, "carol")
 
+	// Once an administrator gives carol's home to fresh ids, both get in.
+	h.homes["carol"] = [2]int{1005, 1005}
+	ensureAll(t, p, "alice", "carol")
+	if h.passwd["alice"] != 1001 || h.passwd["carol"] != 1005 {
+		t.Errorf("alice %d, carol %d; want 1001, 1005", h.passwd["alice"], h.passwd["carol"])
+	}
+}
+
+// The primary group is the user's own. A home's group is taken over only when
+// nobody else has it; otherwise the user keeps the uid and gets a group of
+// their own.
+func TestLocalProvisioner_PrimaryGroupIsTheUsersOwn(t *testing.T) {
+	cases := map[string]func(h *fakeHost, m *IDMap){
+		"system group": func(h *fakeHost, _ *IDMap) {
+			h.homes["alice"] = [2]int{1001, 10}
+			h.groups["wheel"] = 10
+		},
+		"another account's private group": func(h *fakeHost, _ *IDMap) {
+			h.homes["alice"] = [2]int{1001, 1002}
+			h.passwd["bob"], h.gids["bob"], h.groups["bob"] = 1002, 1002, 1002
+			h.homes["bob"] = [2]int{1002, 1002}
+		},
+		"group of an absent user's home": func(h *fakeHost, _ *IDMap) {
+			h.homes["alice"] = [2]int{1001, 1002}
+			h.homes["bob"] = [2]int{1002, 1002}
+		},
+		"gid recorded for another name": func(h *fakeHost, m *IDMap) {
+			h.homes["alice"] = [2]int{1001, 1002}
+			_ = m.Put("bob", 1002, 1002)
+		},
+		"a shared group that exists under another name": func(h *fakeHost, _ *IDMap) {
+			h.homes["alice"] = [2]int{1001, 1500}
+			h.groups["staff"] = 1500
+		},
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newFakeHost()
+			path := filepath.Join(t.TempDir(), "ids")
+			foreign := 0
+			setup(h, &IDMap{Path: path})
+			foreign = h.homes["alice"][1]
+
+			ensureAll(t, localOn(h, path), "alice")
+			if h.passwd["alice"] != 1001 {
+				t.Errorf("uid = %d, want the home owner 1001", h.passwd["alice"])
+			}
+			gid := h.gids["alice"]
+			if gid == foreign || gid < minUserUID {
+				t.Errorf("primary gid = %d, must not be the home's group %d", gid, foreign)
+			}
+			if h.groups["alice"] != gid {
+				t.Errorf("primary gid %d is not the group named alice (%d)", gid, h.groups["alice"])
+			}
+			if msg := h.sharedIDs(); msg != "" {
+				t.Error(msg)
+			}
+		})
+	}
+
+	t.Run("own leftover group -> adopted", func(t *testing.T) {
+		h := newFakeHost()
+		h.homes["alice"] = [2]int{1001, 1001}
+		ensureAll(t, localOn(h, filepath.Join(t.TempDir(), "ids")), "alice")
+		if h.gids["alice"] != 1001 || h.groups["alice"] != 1001 {
+			t.Errorf("gid %d, group alice %d; want 1001", h.gids["alice"], h.groups["alice"])
+		}
+	})
+}
+
+// A failed useradd must not leave anything that keeps the next attempt from
+// working: the retry gets the same ids and succeeds.
+func TestLocalProvisioner_RetryAfterFailedUseradd(t *testing.T) {
+	h := newFakeHost()
+	p := localOn(h, filepath.Join(t.TempDir(), "ids"))
+	h.failUseradd = true
+	if err := p.EnsureUser(context.Background(), "alice"); err == nil {
+		t.Fatal("expected the injected useradd failure")
+	}
+	if _, left := h.groups["alice"]; left {
+		t.Error("the group of the failed account was left behind")
+	}
 	ensureAll(t, p, "alice")
-	if h.passwd["alice"] != 1001 {
-		t.Errorf("uid = %d, want the home owner 1001", h.passwd["alice"])
+	if h.passwd["alice"] != 1000 || h.gids["alice"] != 1000 {
+		t.Errorf("ids after retry = %d:%d, want the reserved 1000:1000", h.passwd["alice"], h.gids["alice"])
 	}
-	if h.gids["alice"] < minUserUID {
-		t.Errorf("primary gid = %d, must be a regular group", h.gids["alice"])
+}
+
+// A group that is already named after the user and that nobody else uses is
+// their private group, whatever its number.
+func TestLocalProvisioner_ReusesGroupNamedAfterUser(t *testing.T) {
+	h := newFakeHost()
+	h.groups["alice"] = 1040
+	ensureAll(t, localOn(h, filepath.Join(t.TempDir(), "ids")), "alice")
+	if h.gids["alice"] != 1040 {
+		t.Errorf("primary gid = %d, want the existing group 1040", h.gids["alice"])
 	}
+	if h.created("groupadd --gid") {
+		t.Errorf("must not create a second group, ran %v", h.ran)
+	}
+}
+
+func TestLocalProvisioner_IDRangeBounds(t *testing.T) {
+	t.Run("last id in range is handed out", func(t *testing.T) {
+		h := newFakeHost()
+		h.homes["zed"] = [2]int{maxUserID - 2, maxUserID - 2}
+		ensureAll(t, localOn(h, filepath.Join(t.TempDir(), "ids")), "alice")
+		if h.passwd["alice"] != maxUserID-1 {
+			t.Errorf("uid = %d, want %d", h.passwd["alice"], maxUserID-1)
+		}
+	})
+	t.Run("range full -> refused", func(t *testing.T) {
+		h := newFakeHost()
+		h.homes["zed"] = [2]int{maxUserID - 1, maxUserID - 1}
+		refused(t, h, localOn(h, filepath.Join(t.TempDir(), "ids")), "alice")
+	})
+	t.Run("home owned by an id above the range -> refused", func(t *testing.T) {
+		h := newFakeHost()
+		h.homes["alice"] = [2]int{maxUserID, maxUserID}
+		refused(t, h, localOn(h, filepath.Join(t.TempDir(), "ids")), "alice")
+	})
+	t.Run("home owned by a system uid -> fresh ids", func(t *testing.T) {
+		h := newFakeHost()
+		h.homes["alice"] = [2]int{0, 0}
+		h.homes["bob"] = [2]int{1002, 1002}
+		ensureAll(t, localOn(h, filepath.Join(t.TempDir(), "ids")), "alice")
+		if h.passwd["alice"] != 1003 || h.gids["alice"] != 1003 {
+			t.Errorf("ids = %d:%d, want fresh 1003:1003", h.passwd["alice"], h.gids["alice"])
+		}
+	})
+}
+
+// Ids are never chosen from a partial picture, and never without a record.
+func TestLocalProvisioner_RefusesWithoutFullPicture(t *testing.T) {
+	for _, broken := range []string{"getent passwd", "getent group", "find"} {
+		t.Run(broken+" fails", func(t *testing.T) {
+			h := newFakeHost()
+			p := localOn(h, filepath.Join(t.TempDir(), "ids"))
+			run := p.Run
+			p.Run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				if cmd := strings.TrimSpace(name + " " + strings.Join(args, " ")); cmd == broken || (name == "find" && broken == "find") {
+					return nil, errors.New("exit status 1")
+				}
+				return run(ctx, name, args...)
+			}
+			refused(t, h, p, "alice")
+		})
+	}
+	t.Run("record cannot be written", func(t *testing.T) {
+		h := newFakeHost()
+		blocker := filepath.Join(t.TempDir(), "file")
+		if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		refused(t, h, localOn(h, filepath.Join(blocker, "ids")), "alice")
+	})
+	t.Run("record is damaged", func(t *testing.T) {
+		h := newFakeHost()
+		path := filepath.Join(t.TempDir(), "ids")
+		if err := os.WriteFile(path, []byte("garbage\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		refused(t, h, localOn(h, path), "alice")
+	})
+}
+
+// An account that already exists is recorded at its next login and let in even
+// when the record cannot be used: nothing is being created.
+func TestLocalProvisioner_RecordsExistingAccounts(t *testing.T) {
+	h := newFakeHost()
+	h.passwd["alice"], h.gids["alice"], h.groups["alice"] = 1001, 1001, 1001
+	path := filepath.Join(t.TempDir(), "ids")
+	ensureAll(t, localOn(h, path), "alice")
+	rec, err := (&IDMap{Path: path}).Load()
+	if err != nil || rec["alice"] != (IDs{1001, 1001}) {
+		t.Errorf("record = %v, %v; want alice 1001:1001", rec, err)
+	}
+
+	if err := os.WriteFile(path, []byte("garbage\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ensureAll(t, localOn(h, path), "alice")
 }
 
 func TestIDMap(t *testing.T) {
@@ -309,10 +594,48 @@ func TestIDMap(t *testing.T) {
 		if err := m.Put("carol", 1001, 1007); err == nil {
 			t.Error("expected an error for a uid another name holds")
 		}
+		if err := m.Put("carol", 1007, 1001); err == nil {
+			t.Error("expected an error for a gid another name holds")
+		}
+	})
+
+	t.Run("a link in place of the file is refused", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "elsewhere")
+		if err := os.WriteFile(target, []byte("alice:1001:1001\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "ids")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := (&IDMap{Path: link}).Load(); err == nil {
+			t.Errorf("got %v, want error", got)
+		}
+	})
+
+	t.Run("a directory others can write is refused", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "state")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		loose := &IDMap{Path: filepath.Join(dir, "ids")}
+		if err := loose.Put("alice", 1001, 1001); err == nil {
+			t.Error("expected Put to refuse the directory")
+		}
+		if err := os.WriteFile(loose.Path, []byte("alice:1001:1001\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := loose.Load(); err == nil {
+			t.Errorf("got %v, want error", got)
+		}
 	})
 
 	t.Run("bad content is an error, not an empty map", func(t *testing.T) {
-		for _, body := range []string{"alice:1001\n", "alice:x:1001\n", "alice:500:1001\n", "Alice:1001:1001\n", "alice:1001:1001\nalice:1002:1002\n", "alice:1001:1001\nbob:1001:1002\n"} {
+		for _, body := range []string{"alice:1001\n", "alice:x:1001\n", "alice:500:1001\n", "Alice:1001:1001\n", "alice:1001:1001\nalice:1002:1002\n", "alice:1001:1001\nbob:1001:1002\n", "alice:1001:1001\nbob:1002:1001\n"} {
 			bad := filepath.Join(t.TempDir(), "ids")
 			if err := os.WriteFile(bad, []byte(body), 0o600); err != nil {
 				t.Fatal(err)

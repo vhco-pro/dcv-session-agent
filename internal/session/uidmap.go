@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 // DefaultIDMapPath is where the local backend records the ids of the accounts
@@ -56,22 +57,27 @@ func (m *IDMap) Load() (map[string]IDs, error) {
 
 func (m *IDMap) load() (map[string]IDs, error) {
 	out := map[string]IDs{}
-	f, err := os.Open(m.Path)
+	// Trust the file only as a regular file (not a link) that the agent's own
+	// user owns and nobody else can write, in a directory of the same kind.
+	fi, err := os.Lstat(m.Path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return out, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("id map: %w", err)
+		return nil, fmt.Errorf("id map: checking %s: %w", m.Path, err)
+	}
+	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o022 != 0 || !ownedByUs(fi) {
+		return nil, fmt.Errorf("id map: %s must be a regular file owned by the agent's user that nobody else can write", m.Path)
+	}
+	if err := trustedDir(filepath.Dir(m.Path)); err != nil {
+		return nil, err
+	}
+	f, err := os.Open(m.Path)
+	if err != nil {
+		return nil, fmt.Errorf("id map: opening %s: %w", m.Path, err)
 	}
 	defer func() { _ = f.Close() }()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("id map: %w", err)
-	}
-	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o022 != 0 {
-		return nil, fmt.Errorf("id map: %s must be a regular file that only its owner can write", m.Path)
-	}
-	uids := map[int]string{}
+	uids, gids := map[int]string{}, map[int]string{}
 	sc := bufio.NewScanner(f)
 	for line := 1; sc.Scan(); line++ {
 		text := strings.TrimSpace(sc.Text())
@@ -93,10 +99,13 @@ func (m *IDMap) load() (map[string]IDs, error) {
 		if other, dup := uids[uid]; dup {
 			return nil, fmt.Errorf("id map: %s line %d gives %q the uid of %q", m.Path, line, parts[0], other)
 		}
-		out[parts[0]], uids[uid] = IDs{uid, gid}, parts[0]
+		if other, dup := gids[gid]; dup {
+			return nil, fmt.Errorf("id map: %s line %d gives %q the gid of %q", m.Path, line, parts[0], other)
+		}
+		out[parts[0]], uids[uid], gids[gid] = IDs{uid, gid}, parts[0], parts[0]
 	}
 	if err := sc.Err(); err != nil {
-		return nil, fmt.Errorf("id map: %w", err)
+		return nil, fmt.Errorf("id map: reading %s: %w", m.Path, err)
 	}
 	return out, nil
 }
@@ -126,16 +135,22 @@ func (m *IDMap) Put(name string, uid, gid int) error {
 		if ids.UID == uid {
 			return fmt.Errorf("id map: uid %d is recorded for %q", uid, other)
 		}
+		if ids.GID == gid {
+			return fmt.Errorf("id map: gid %d is recorded for %q", gid, other)
+		}
 	}
 	all[name] = IDs{uid, gid}
 
 	dir := filepath.Dir(m.Path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("id map: %w", err)
+		return fmt.Errorf("id map: creating %s: %w", dir, err)
+	}
+	if err := trustedDir(dir); err != nil {
+		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".ids-*")
 	if err != nil {
-		return fmt.Errorf("id map: %w", err)
+		return fmt.Errorf("id map: creating a temporary file: %w", err)
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }() // no-op after the rename
 	w := bufio.NewWriter(tmp)
@@ -143,10 +158,35 @@ func (m *IDMap) Put(name string, uid, gid int) error {
 		_, _ = fmt.Fprintf(w, "%s:%d:%d\n", n, all[n].UID, all[n].GID)
 	}
 	if err := errors.Join(w.Flush(), tmp.Chmod(0o600), tmp.Sync(), tmp.Close()); err != nil {
-		return fmt.Errorf("id map: %w", err)
+		return fmt.Errorf("id map: writing %s: %w", tmp.Name(), err)
 	}
 	if err := os.Rename(tmp.Name(), m.Path); err != nil {
-		return fmt.Errorf("id map: %w", err)
+		return fmt.Errorf("id map: replacing %s: %w", m.Path, err)
+	}
+	// Make the rename itself durable.
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
 	}
 	return nil
+}
+
+// trustedDir requires dir to be a real directory (not a link) that the agent's
+// own user owns and nobody else can write.
+func trustedDir(dir string) error {
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("id map: checking %s: %w", dir, err)
+	}
+	if !fi.IsDir() || fi.Mode().Perm()&0o022 != 0 || !ownedByUs(fi) {
+		return fmt.Errorf("id map: %s must be a directory owned by the agent's user that nobody else can write", dir)
+	}
+	return nil
+}
+
+// ownedByUs reports whether the file belongs to the user the agent runs as
+// (root in production).
+func ownedByUs(fi fs.FileInfo) bool {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == os.Geteuid()
 }
