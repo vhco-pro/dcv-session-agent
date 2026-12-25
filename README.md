@@ -110,6 +110,7 @@ A host whose `/etc/passwd` is rebuilt on instance replace needs nothing: its
 accounts are created again by the new version. The same command lets the agent
 use an account that was created some other way.
 
+<<<<<<< HEAD
 The `local` backend records the uid and gid of every account in
 `/home/.dcv-session-agent/ids` (root only, one `name:uid:gid` line each). When
 `/home` is a volume that outlives the instance, an account created again after a
@@ -119,8 +120,11 @@ under `/home`.
 
 A login is refused, and the log says why, when the uid an account needs is held
 by another account, recorded for another name, or owns a second directory under
-`/home`. To repair a host in that state, give each affected home to ids of its
-own and connect again:
+`/home`. The last case includes any other directory directly under `/home` that
+the same uid owns, such as a copy `/home/<user>.bak` or a shared project
+directory: move it elsewhere or give it to another owner. To repair a host where
+two users' homes share an owner, give each affected home to ids of its own and
+connect again:
 
 ```sh
 ls -ln /home                        # find the homes that share an owner
@@ -129,6 +133,8 @@ chown -R <free uid>:<free gid> /home/<user>
 
 To fix a user's ids in advance, add a `name:uid:gid` line to the file.
 
+=======
+>>>>>>> origin/main
 ## Repository layout
 
 ```
