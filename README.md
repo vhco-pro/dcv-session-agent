@@ -110,7 +110,6 @@ A host whose `/etc/passwd` is rebuilt on instance replace needs nothing: its
 accounts are created again by the new version. The same command lets the agent
 use an account that was created some other way.
 
-<<<<<<< HEAD
 The `local` backend records the uid and gid of every account in
 `/home/.dcv-session-agent/ids` (root only, one `name:uid:gid` line each). When
 `/home` is a volume that outlives the instance, an account created again after a
@@ -133,8 +132,6 @@ chown -R <free uid>:<free gid> /home/<user>
 
 To fix a user's ids in advance, add a `name:uid:gid` line to the file.
 
-=======
->>>>>>> origin/main
 ## Repository layout
 
 ```
