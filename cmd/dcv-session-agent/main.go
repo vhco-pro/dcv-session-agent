@@ -36,7 +36,19 @@ func main() {
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 
+	// Take the listening socket before anything else runs, so no command and no
+	// goroutine started below sees the passed descriptor or its variables.
 	addr := getenv("DSA_ADDR", "127.0.0.1:8444")
+	ln, given, err := takeSocket(firstPassedFD, addr)
+	if err != nil {
+		log.Error("cannot listen", "err", err)
+		os.Exit(1)
+	}
+	if !given {
+		log.Warn("DSA_SELF_BIND is set: listening on a port this process bound itself, which nothing holds while it is not running",
+			"addr", ln.Addr().String())
+	}
+
 	// No-redirect client: the verifier re-executes a client-supplied URL, so it
 	// must never follow a 30x to an unvalidated host (SSRF). See verifier.NoRedirectClient.
 	client := verifier.NoRedirectClient(10 * time.Second)
@@ -101,20 +113,6 @@ func main() {
 		Log:         log,
 	}
 	go func() { _ = accountant.Run(context.Background()) }()
-
-	ln, given, err := listen(os.Getenv, os.Getpid(), firstPassedFD, addr)
-	if err != nil {
-		log.Error("cannot listen", "err", err)
-		os.Exit(1)
-	}
-	// The variables are for this process only; do not hand them to commands.
-	_ = os.Unsetenv("LISTEN_PID")
-	_ = os.Unsetenv("LISTEN_FDS")
-	_ = os.Unsetenv("LISTEN_FDNAMES")
-	if !given {
-		log.Warn("listening on a port this process bound itself; start the agent from dcv-session-agent.socket so the port is held from boot",
-			"addr", ln.Addr().String())
-	}
 
 	srv := &http.Server{
 		Handler:           loopbackOnly(mux),

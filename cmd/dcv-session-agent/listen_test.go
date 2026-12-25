@@ -1,11 +1,14 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -60,15 +63,40 @@ func TestListen_UsesTheSocketItWasGiven(t *testing.T) {
 	}
 }
 
-func TestListen_BindsItselfWithoutASocket(t *testing.T) {
+// Binding the port itself is for standalone use and has to be asked for.
+func TestListen_BindsItselfOnlyWhenAllowed(t *testing.T) {
 	pid := os.Getpid()
-	cases := map[string]map[string]string{
-		"nothing set":               {},
-		"meant for another process": {"LISTEN_PID": strconv.Itoa(pid + 1), "LISTEN_FDS": "1"},
-		"no sockets passed":         {"LISTEN_PID": strconv.Itoa(pid), "LISTEN_FDS": "0"},
+	other := strconv.Itoa(pid + 1)
+
+	refused := map[string]map[string]string{
+		"nothing set":                         {},
+		"socket meant for another process":    {"LISTEN_PID": other, "LISTEN_FDS": "1"},
+		"self-bind set to something else":     {"DSA_SELF_BIND": "true"},
+		"self-bind empty":                     {"DSA_SELF_BIND": ""},
+		"handover without a count":            {"LISTEN_PID": strconv.Itoa(pid), "DSA_SELF_BIND": "1"},
+		"handover with no sockets":            {"LISTEN_PID": strconv.Itoa(pid), "LISTEN_FDS": "0", "DSA_SELF_BIND": "1"},
+		"handover with a negative count":      {"LISTEN_PID": strconv.Itoa(pid), "LISTEN_FDS": "-1", "DSA_SELF_BIND": "1"},
+		"self-bind on a non-loopback address": {"DSA_SELF_BIND": "1", "addr": "0.0.0.0:0"},
 	}
-	for name, vars := range cases {
-		t.Run(name, func(t *testing.T) {
+	for name, vars := range refused {
+		t.Run(name+" -> refused", func(t *testing.T) {
+			addr := "127.0.0.1:0"
+			if a, ok := vars["addr"]; ok {
+				addr = a
+			}
+			if ln, _, err := listen(env(vars), pid, 3, addr); err == nil {
+				_ = ln.Close()
+				t.Error("expected an error")
+			}
+		})
+	}
+
+	allowed := map[string]map[string]string{
+		"asked for":                             {"DSA_SELF_BIND": "1"},
+		"asked for, socket for another process": {"DSA_SELF_BIND": "1", "LISTEN_PID": other, "LISTEN_FDS": "1"},
+	}
+	for name, vars := range allowed {
+		t.Run(name+" -> binds", func(t *testing.T) {
 			ln, given, err := listen(env(vars), pid, 3, "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
@@ -117,6 +145,34 @@ func TestListen_RefusesAHandoverItCannotUse(t *testing.T) {
 			t.Error("expected an error")
 		}
 	})
+	t.Run("descriptor is closed", func(t *testing.T) {
+		f, err := os.CreateTemp(t.TempDir(), "gone")
+		if err != nil {
+			t.Fatal(err)
+		}
+		fd := f.Fd()
+		_ = f.Close()
+		if ln, _, err := listen(mine("1"), pid, fd, "127.0.0.1:0"); err == nil {
+			_ = ln.Close()
+			t.Error("expected an error")
+		}
+	})
+	t.Run("socket is not on loopback", func(t *testing.T) {
+		wide, err := net.Listen("tcp", "0.0.0.0:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = wide.Close() }()
+		f, err := wide.(*net.TCPListener).File()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.Close() }()
+		if ln, _, err := listen(mine("1"), pid, f.Fd(), "127.0.0.1:0"); err == nil {
+			_ = ln.Close()
+			t.Error("expected an error")
+		}
+	})
 	t.Run("socket is not TCP", func(t *testing.T) {
 		ul, err := net.Listen("unix", t.TempDir()+"/s")
 		if err != nil {
@@ -135,21 +191,37 @@ func TestListen_RefusesAHandoverItCannotUse(t *testing.T) {
 	})
 }
 
-// Commands the agent starts must not receive the listening socket.
-func TestListen_InheritedSocketIsNotPassedOn(t *testing.T) {
+// Commands the agent starts must receive neither the listening socket nor the
+// variables that describe it. systemd passes the descriptor without the
+// close-on-exec flag, so the test clears the flag first, as on a real start.
+func TestTakeSocket_NothingCrossesExec(t *testing.T) {
 	fd, _ := inherited(t)
-	pid := os.Getpid()
-	ln, _, err := listen(env(map[string]string{"LISTEN_PID": strconv.Itoa(pid), "LISTEN_FDS": "1"}), pid, fd, "")
+	setCloseOnExec(t, fd, false)
+	t.Setenv("LISTEN_PID", strconv.Itoa(os.Getpid()))
+	t.Setenv("LISTEN_FDS", "1")
+	t.Setenv("LISTEN_FDNAMES", "dcv-session-agent.socket")
+
+	probe := func() string {
+		script := fmt.Sprintf(`[ -e /proc/self/fd/%d ] && echo "descriptor open"; env | grep '^LISTEN_'; true`, fd)
+		out, err := exec.Command("/bin/sh", "-c", script).CombinedOutput()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
+	if before := probe(); !strings.Contains(before, "descriptor open") || !strings.Contains(before, "LISTEN_FDS=1") {
+		t.Fatalf("the test setup does not leak, so it proves nothing: %q", before)
+	}
+
+	ln, given, err := takeSocket(fd, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = ln.Close() }()
-	if !closeOnExec(t, fd) {
-		t.Error("the inherited descriptor must be close-on-exec")
+	if !given {
+		t.Error("expected the passed socket to be used")
 	}
-	f, err := ln.(*net.TCPListener).File()
-	if err != nil {
-		t.Fatal(err)
+	if after := probe(); after != "" {
+		t.Errorf("a command started after the handover still sees: %q", after)
 	}
-	defer func() { _ = f.Close() }()
 }

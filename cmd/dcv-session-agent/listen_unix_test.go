@@ -5,11 +5,13 @@ import (
 	"testing"
 )
 
-func closeOnExec(t *testing.T, fd uintptr) bool {
+func setCloseOnExec(t *testing.T, fd uintptr, on bool) {
 	t.Helper()
-	flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, fd, syscall.F_GETFD, 0)
-	if errno != 0 {
+	var flag uintptr
+	if on {
+		flag = syscall.FD_CLOEXEC
+	}
+	if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, fd, syscall.F_SETFD, flag); errno != 0 {
 		t.Fatal(errno)
 	}
-	return flags&syscall.FD_CLOEXEC != 0
 }

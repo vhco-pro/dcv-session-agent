@@ -72,29 +72,49 @@ Two HTTP surfaces, both reached only over the localhost SSM tunnel (never intern
 
 ## Install & configure
 
-Drop the static binary at `/usr/local/bin/dcv-session-agent`, install both units
-from [`deploy/`](./deploy/) (`dcv-session-agent.socket` and
-`dcv-session-agent.service`), and run
-`systemctl enable --now dcv-session-agent.socket dcv-session-agent.service`.
+Drop the static binary at `/usr/local/bin/dcv-session-agent` and install both
+units from [`deploy/`](./deploy/): `dcv-session-agent.socket` and
+`dcv-session-agent.service`.
 
-systemd binds the port from the socket unit early in boot and keeps it bound
-while the service restarts; the service receives the listening socket. The
-address is **loopback only** and is reached over the client's SSM port-forward.
-(The companion DCV `dcv.conf` points its `auth-token-verifier` at
+systemd binds the port from the socket unit early in boot and holds it for as
+long as that unit is active, including while the service restarts or keeps
+failing. The service receives the listening socket and does not start without
+one. The address is **loopback only** and is reached over the client's SSM
+port-forward. (The companion DCV `dcv.conf` points its `auth-token-verifier` at
 `http://127.0.0.1:8444/validate-authentication-token`.) To change the port, edit
 `ListenStream=` in the socket unit and the URL in `dcv.conf` together.
 
-**Upgrade step.** A host that runs the service without the socket unit installs
-the socket unit, replaces the service unit, and then runs
-`systemctl daemon-reload`, `systemctl stop dcv-session-agent.service` and the
-`enable --now` command above.
+**First install and cutover from a version without the socket unit.** Do it in
+this order, with nobody connected:
+
+1. `systemctl stop dcvserver.service dcv-session-agent.service`
+2. Install the binary and both units, then `systemctl daemon-reload`.
+3. `systemctl enable --now dcv-session-agent.socket`
+4. Check that systemd holds the port: `ss -ltnp 'sport = :8444'` must show
+   `systemd`. If another process has it, the socket unit fails; find and remove
+   that process before going on.
+5. `systemctl enable --now dcv-session-agent.service`, then
+   `systemctl start dcvserver.service`.
+
+**Routine updates** replace the binary and run
+`systemctl restart dcv-session-agent.service`. Do not stop or restart the socket
+unit: that releases the port until it is bound again.
+
+**Known limit.** Port 8444 is one that any local user may bind. The socket unit
+keeps it taken from early boot on, which is what protects it; a port below 1024
+would be out of reach of unprivileged users altogether and is a possible later
+change (it moves the verifier URL in `dcv.conf`).
+
+**Running by hand.** Without systemd the agent refuses to start. For a test run,
+set `DSA_SELF_BIND=1` and it binds `DSA_ADDR` itself.
 
 All configuration is environment variables on the unit (`DSA_` = **D**cv
 **S**ession **A**gent); every one has a safe default:
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `DSA_ADDR` | `127.0.0.1:8444` | Listen address when the agent is started without the socket unit (for example by hand). With the socket unit, `ListenStream=` decides. Loopback is enforced regardless - a `0.0.0.0` misconfig cannot expose the verifier. |
+| `DSA_ADDR` | `127.0.0.1:8444` | Listen address, used only with `DSA_SELF_BIND=1`. Must be a loopback address. Under systemd, `ListenStream=` in the socket unit decides. |
+| `DSA_SELF_BIND` | unset | Set to `1` to let the agent bind `DSA_ADDR` itself when no socket is passed. For running by hand; nothing holds the port then. |
 | `DSA_IDLE_TIMEOUT` | `30m` | Power the instance off after this long with zero DCV connections. `0` disables idle auto-stop. |
 | `DSA_IDLE_INTERVAL` | `1m` | How often idle is sampled. |
 | `DSA_PROVISIONING` | auto | User backend: `local` (useradd) or `sssd` (directory). Auto-detected; set to override. |

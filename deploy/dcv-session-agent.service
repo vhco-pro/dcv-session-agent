@@ -15,12 +15,16 @@ Description=Multi-user Amazon DCV workstation agent (session provisioning + toke
 After=dcvserver.service dcv-session-agent.socket
 Wants=dcvserver.service
 Requires=dcv-session-agent.socket
+# No start rate limit: when a service hits it, systemd also fails its socket
+# unit and closes the listening socket. A service that keeps failing must keep
+# retrying while the socket unit goes on holding the port.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 User=root
-# The listen address is set in dcv-session-agent.socket. DSA_ADDR applies only
-# when the agent is started without that unit.
+# The listen address is set in dcv-session-agent.socket. The agent does not
+# start without the socket that unit passes.
 ExecStart=/usr/local/bin/dcv-session-agent
 Restart=on-failure
 RestartSec=2
