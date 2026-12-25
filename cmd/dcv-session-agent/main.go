@@ -102,15 +102,28 @@ func main() {
 	}
 	go func() { _ = accountant.Run(context.Background()) }()
 
+	ln, given, err := listen(os.Getenv, os.Getpid(), firstPassedFD, addr)
+	if err != nil {
+		log.Error("cannot listen", "err", err)
+		os.Exit(1)
+	}
+	// The variables are for this process only; do not hand them to commands.
+	_ = os.Unsetenv("LISTEN_PID")
+	_ = os.Unsetenv("LISTEN_FDS")
+	_ = os.Unsetenv("LISTEN_FDNAMES")
+	if !given {
+		log.Warn("listening on a port this process bound itself; start the agent from dcv-session-agent.socket so the port is held from boot",
+			"addr", ln.Addr().String())
+	}
+
 	srv := &http.Server{
-		Addr:              addr,
 		Handler:           loopbackOnly(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	log.Info("dcv-session-agent listening", "addr", addr, "provisioning", prov.Name(),
+	log.Info("dcv-session-agent listening", "addr", ln.Addr().String(), "socketPassed", given, "provisioning", prov.Name(),
 		"allowedAccounts", strings.Join(policy.Accounts(), ","), "allowedRolePattern", policy.RolePattern(),
 		"idleTimeout", accountant.IdleTimeout, "idleInterval", accountant.Interval)
-	if err := srv.ListenAndServe(); err != nil {
+	if err := srv.Serve(ln); err != nil {
 		log.Error("server exited", "err", err)
 		os.Exit(1)
 	}

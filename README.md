@@ -72,18 +72,29 @@ Two HTTP surfaces, both reached only over the localhost SSM tunnel (never intern
 
 ## Install & configure
 
-Drop the static binary at `/usr/local/bin/dcv-session-agent`, install the unit
-from [`deploy/`](./deploy/dcv-session-agent.service), and `systemctl enable --now
-dcv-session-agent`. It binds **loopback only** and is reached over the client's
-SSM port-forward. (The companion DCV `dcv.conf` points its
-`auth-token-verifier` at `http://127.0.0.1:8444/validate-authentication-token`.)
+Drop the static binary at `/usr/local/bin/dcv-session-agent`, install both units
+from [`deploy/`](./deploy/) (`dcv-session-agent.socket` and
+`dcv-session-agent.service`), and run
+`systemctl enable --now dcv-session-agent.socket dcv-session-agent.service`.
+
+systemd binds the port from the socket unit early in boot and keeps it bound
+while the service restarts; the service receives the listening socket. The
+address is **loopback only** and is reached over the client's SSM port-forward.
+(The companion DCV `dcv.conf` points its `auth-token-verifier` at
+`http://127.0.0.1:8444/validate-authentication-token`.) To change the port, edit
+`ListenStream=` in the socket unit and the URL in `dcv.conf` together.
+
+**Upgrade step.** A host that runs the service without the socket unit installs
+the socket unit, replaces the service unit, and then runs
+`systemctl daemon-reload`, `systemctl stop dcv-session-agent.service` and the
+`enable --now` command above.
 
 All configuration is environment variables on the unit (`DSA_` = **D**cv
 **S**ession **A**gent); every one has a safe default:
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `DSA_ADDR` | `127.0.0.1:8444` | Listen address. Loopback is enforced regardless - a `0.0.0.0` misconfig cannot expose the verifier. |
+| `DSA_ADDR` | `127.0.0.1:8444` | Listen address when the agent is started without the socket unit (for example by hand). With the socket unit, `ListenStream=` decides. Loopback is enforced regardless - a `0.0.0.0` misconfig cannot expose the verifier. |
 | `DSA_IDLE_TIMEOUT` | `30m` | Power the instance off after this long with zero DCV connections. `0` disables idle auto-stop. |
 | `DSA_IDLE_INTERVAL` | `1m` | How often idle is sampled. |
 | `DSA_PROVISIONING` | auto | User backend: `local` (useradd) or `sssd` (directory). Auto-detected; set to override. |
@@ -142,7 +153,7 @@ internal/session/        provisioning backends (local/sssd, auto-detected) + ens
 internal/authz/          optional authorization rules (allow-all / group / allowlist)
 internal/idle/           host-wide idle accounting → instance auto-stop
 internal/imds/           instance id, region and account from instance metadata
-deploy/                  systemd unit
+deploy/                  systemd socket and service units
 ```
 
 ## Design docs

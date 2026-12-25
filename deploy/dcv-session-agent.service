@@ -1,21 +1,26 @@
 # systemd unit for the multi-user DCV on-box agent.
-# Install: copy the binary to /usr/local/bin/dcv-session-agent and this unit to
-# /etc/systemd/system/, then: systemctl enable --now dcv-session-agent
+# Install: copy the binary to /usr/local/bin/dcv-session-agent and this unit and
+# dcv-session-agent.socket to /etc/systemd/system/, then:
+#   systemctl enable --now dcv-session-agent.socket dcv-session-agent.service
 #
-# Both endpoints (/validate-authentication-token and /ensure-session) bind to
-# loopback only and are reached over the client's SSM port-forward. Session
+# Both endpoints (/validate-authentication-token and /ensure-session) are served
+# on the loopback socket that dcv-session-agent.socket holds, and are reached
+# over the client's SSM port-forward. The service is enabled as well as the
+# socket because it also runs the idle accounting, which must start at boot. Session
 # provisioning needs root to impersonate users for `dcv create-session` and to
 # run useradd, hence User=root.
 
 [Unit]
 Description=Multi-user Amazon DCV workstation agent (session provisioning + token verifier)
-After=dcvserver.service
+After=dcvserver.service dcv-session-agent.socket
 Wants=dcvserver.service
+Requires=dcv-session-agent.socket
 
 [Service]
 Type=simple
 User=root
-Environment=DSA_ADDR=127.0.0.1:8444
+# The listen address is set in dcv-session-agent.socket. DSA_ADDR applies only
+# when the agent is started without that unit.
 ExecStart=/usr/local/bin/dcv-session-agent
 Restart=on-failure
 RestartSec=2
