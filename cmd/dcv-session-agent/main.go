@@ -65,7 +65,7 @@ func main() {
 
 	// Provisioning backend auto-detected (D1): directory-joined → sssd, else local.
 	prov := session.DetectProvisioner(context.Background(), session.DefaultRunner, log)
-	mgr := session.NewManager(prov, session.DefaultRunner, log)
+	mgr := session.NewManager(prov, nil, log)
 	// Per-user resource caps (MU-10); unset = unlimited.
 	mgr.Limits = session.Limits{
 		CPUQuota:  os.Getenv("DSA_USER_CPU_QUOTA"),
@@ -91,6 +91,8 @@ func main() {
 	v.Authz = authorizer
 	// A connection is accepted only for an account the backend would use as is.
 	v.Account = prov.CheckUser
+	// ...and only into a session that is that user's own.
+	v.Session = mgr.CheckSession
 	ensure.Authz = authorizer
 
 	mux := http.NewServeMux()

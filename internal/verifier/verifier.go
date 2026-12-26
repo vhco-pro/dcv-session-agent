@@ -121,6 +121,9 @@ type Handler struct {
 	// Account reports whether the provisioning backend accepts the local account
 	// of a mapped user as it is (session.Provisioner.CheckUser). nil => not asked.
 	Account func(ctx context.Context, username string) error
+	// Session reports whether the session named after a mapped user is that
+	// user's own (session.Manager.CheckSession). nil => not asked.
+	Session func(ctx context.Context, username string) error
 	Log     *slog.Logger
 }
 
@@ -193,6 +196,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.Log.Warn("identity/session mismatch", "user", user, "sessionId", sessionID)
 		writeDeny(w, "not authorized for this session")
 		return
+	}
+	// The name alone is not enough: the session under it must be the user's own.
+	if h.Session != nil {
+		if err := h.Session(r.Context(), user); err != nil {
+			h.Log.Warn("session refused", "user", user, "err", err)
+			writeDeny(w, "not authorized for this session")
+			return
+		}
 	}
 	h.Log.Info("token accepted", "user", user, "sessionId", sessionID)
 	writeAllow(w, user)

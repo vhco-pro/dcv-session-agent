@@ -263,6 +263,42 @@ func TestHandler_ChecksLocalAccount(t *testing.T) {
 	}
 }
 
+// A valid token for the caller's own session name is refused when the session
+// of that name is not the caller's own.
+func TestHandler_ChecksSession(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(stsXML))
+	}))
+	defer srv.Close()
+	withAllowedHost(t, mustHost(t, srv.URL))
+	form := url.Values{"sessionId": {"alice"}, "authenticationToken": {srv.URL + "/?Action=GetCallerIdentity&Version=2011-06-15"}}
+
+	var asked []string
+	h := NewHandler(srv.Client(), testPolicy(t).Map, nil)
+	h.Session = func(_ context.Context, user string) error {
+		asked = append(asked, user)
+		return errors.New("not this user's session")
+	}
+	if body := postForm(h, form).Body.String(); !strings.Contains(body, `result="no"`) {
+		t.Errorf("got %q, want deny when the session check fails", body)
+	}
+	if !slices.Equal(asked, []string{"alice"}) {
+		t.Errorf("session check asked for %v, want [alice]", asked)
+	}
+
+	// Not asked for a session the caller may not reach anyway.
+	asked = nil
+	other := url.Values{"sessionId": {"bob"}, "authenticationToken": form["authenticationToken"]}
+	if body := postForm(h, other).Body.String(); !strings.Contains(body, `result="no"`) || len(asked) != 0 {
+		t.Errorf("got %q, asked %v; want deny without a session check", body, asked)
+	}
+
+	h.Session = func(context.Context, string) error { return nil }
+	if body := postForm(h, form).Body.String(); !strings.Contains(body, `result="yes"`) {
+		t.Errorf("got %q, want allow when the session check passes", body)
+	}
+}
+
 // denyAll implements authz.Authorizer and refuses everyone.
 type denyAll struct{}
 
